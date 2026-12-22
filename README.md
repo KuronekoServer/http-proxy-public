@@ -8,6 +8,59 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 - 送受両側の IP とポートを記録する日次ログ、SHA-256 ハッシュチェーン、CSV・テキスト・元の JSONL 出力
 - Go バイナリに埋め込まれた管理画面。フロントエンドのビルドや外部 CDN は不要です。
 
+## GitHub Releases からインストール
+
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で v0.1.0 が公開されたら、Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb を選べます。公開運用の準備は [デプロイ手順](docs/DEPLOY.md) を参照してください。
+
+### ダウンロードと検証
+
+GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実行します。次の例は tar.gz 用です。Ubuntu で .deb を使う場合は `format=deb` に変更します。いずれかの検証に失敗した場合はインストールを中止してください。
+
+```bash
+set -euo pipefail
+repo=KuronekoServer/http-proxy-public
+ver=0.1.0
+format=tar
+case "$(uname -m)" in
+  x86_64) arch=amd64 ;;
+  aarch64) arch=arm64 ;;
+  *) echo '未対応の CPU です' >&2; exit 1 ;;
+esac
+case "$format" in
+  tar) asset="kproxy_${ver}_linux_${arch}.tar.gz" ;;
+  deb) asset="kproxy_${ver}-1_${arch}.deb" ;;
+esac
+gh release download "v$ver" -R "$repo" -p SHA256SUMS -p "$asset"
+for file in SHA256SUMS "$asset"; do
+  gh attestation verify "$file" -R "$repo" --source-ref "refs/tags/v$ver" \
+    --signer-workflow "$repo/.github/workflows/release.yml"
+done
+sha256sum --check --strict --ignore-missing SHA256SUMS
+```
+
+ダウンロードしたファイルに `OK` が表示されたことを確認し、同じシェルで選んだ形式の手順だけを実行します。
+
+### tar.gz
+
+```bash
+tar -xzf "$asset"
+sudo install -m 0755 kproxy /usr/local/bin/kproxy
+/usr/local/bin/kproxy version
+cp config.example.yaml config.yaml
+```
+
+ローカルで試す場合は `kproxy serve -config config.yaml` を実行します。常駐させる場合は同梱の `deploy/kproxy.service` と下記の systemd 手順を使います。
+
+### .deb
+
+```bash
+sudo apt install "./$asset"
+/usr/bin/kproxy version
+sudoedit /etc/kproxy/config.yaml
+```
+
+初回インストール時はサービスが無効で停止しています。設定と起動方法は次の PPA 版と共通です。両パッケージの版番号の違いは [配布手順](docs/PACKAGING.md) を参照してください。
+
 ## aptでインストール (Ubuntu PPA)
 
 PPA は公開準備中です。公開後、`OWNER` を実際の Launchpad アカウント名またはチーム名に置き換えてください。PPA 名が異なる場合は `kproxy` の部分も変更します。
@@ -31,10 +84,10 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.1.0 の配布版では `kproxy 0.1.0` を表示します。
 
 ```sh
-go build -trimpath -ldflags "-s -w -X github.com/KuronekoServer/http-proxy-public/internal/version.Version=v0.1.0" -o kproxy ./cmd/kproxy
+go build -trimpath -o kproxy ./cmd/kproxy
 cp config.example.yaml config.yaml
 ./kproxy serve -config config.yaml
 ```
@@ -127,9 +180,9 @@ dashboard:
 - ログ保存先は1プロセスで使用し、空き容量と書き込みエラーを監視してください。停止には SIGTERM または Ctrl+C を使います。
 - 日本で公開プロキシを運営する場合、提供形態によって **電気通信事業の届出**などが必要になることがあります。ログの保全・開示は通信の秘密に配慮し、捜査関係事項照会や令状などの法的手続に沿って判断してください。運用開始前や照会対応時は管轄の総合通信局や電気通信・個人情報に詳しい弁護士へ確認してください。 [電気通信事業法](https://laws.e-gov.go.jp/law/359AC0000000086) · [e-Gov の届出案内](https://shinsei.e-gov.go.jp/recept/procedure/lists/procedureInformation?gtaTetCd=145181GA00001) · [刑事訴訟法](https://laws.e-gov.go.jp/law/323AC0000000131)
 
-### systemd（手動ビルドの場合）
+### systemd（tar.gz・手動ビルドの場合）
 
-PPA 版には専用のユニットが含まれます。以下は手動でビルドしたバイナリ向けの手順です。
+.deb 版には専用のユニットが含まれます。以下は tar.gz または手動ビルドのバイナリ向けの手順です。
 
 専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。書き込み先は `/var/lib/kproxy` です。設定例の相対パス `logs` と `bans.json` はこのディレクトリを基準にします。
 
@@ -144,7 +197,7 @@ sudo systemctl enable --now kproxy.service
 コンテナ内で HTTP を受けるには、コンテナ用 YAML の `listen.http` を `[":8080"]` に変更し、`acl.allow_client_cidrs` にコンテナから見える許可済みクライアントの範囲を指定してください。設定ファイルは UID 65532 から読み取り可能にし、ホスト側の状態ディレクトリは同 UID から書き込み可能にします。
 
 ```sh
-docker build --build-arg VERSION=v0.1.0 -t kproxy:local .
+docker build -t kproxy:local .
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --ulimit nofile=1048576:1048576 -p 127.0.0.1:8080:8080/tcp \
   --mount type=bind,src="$PWD/config.container.yaml",dst=/etc/kproxy/config.yaml,readonly \

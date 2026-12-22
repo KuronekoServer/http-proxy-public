@@ -155,6 +155,14 @@ func (s *Server) admit(name string, remote, local net.Addr, closeConn func()) (*
 	if r != guard.OK {
 		s.stats.Deny(string(r))
 		closeConn()
+		// Rejections precede TLS and request parsing. Only the accepted
+		// socket tuple is known, and no outbound connection exists.
+		b := addr(local)
+		s.logs.Log(&accesslog.Record{
+			ConnID: s.stats.NewID(), Listener: name, Method: "ACCEPT", Result: string(r),
+			ClientIP: a.Addr().String(), ClientPort: int(a.Port()),
+			LocalIP: b.Addr().String(), LocalPort: int(b.Port()),
+		})
 		return nil, nil
 	}
 	ci := &connection{id: s.stats.NewID(), name: name, client: a, local: addr(local), close: closeConn}

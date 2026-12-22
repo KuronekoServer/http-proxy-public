@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -53,8 +54,9 @@ func New(cfg config.Dashboard, deps proxy.Dashboard, tlsConfig *tls.Config) (*Se
 	mux.HandleFunc("GET /api/overview", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, http.StatusOK, struct {
 			stats.Snapshot
-			Now int64 `json:"now"`
-		}{deps.Stats.Snapshot(), time.Now().Unix()})
+			Now        int64 `json:"now"`
+			Goroutines int   `json:"goroutines"`
+		}{deps.Stats.Snapshot(), time.Now().Unix(), runtime.NumGoroutine()})
 	})
 	mux.HandleFunc("GET /api/sessions", s.sessions)
 	mux.HandleFunc("POST /api/sessions/kill", s.kill)

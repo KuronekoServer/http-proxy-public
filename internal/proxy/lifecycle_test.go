@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -59,6 +60,31 @@ func TestHTTPSAbsoluteAndHeaderPolicy(t *testing.T) {
 	}
 }
 
+func TestAcceptRejectionLog(t *testing.T) {
+	cfg := testConfig(t, 80)
+	s, stop := start(t, cfg)
+	s.guard.Ban(netip.MustParsePrefix("127.0.0.1/32"), time.Minute, "test", "manual")
+	c := dial(t, s, "http")
+	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("expected EOF before sending a request, got %v", err)
+	}
+	stop()
+	n := 0
+	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, _ []byte) bool {
+		n++
+		if r.Method != "ACCEPT" || r.Result != string(guard.Banned) || r.Listener != "http" || r.ConnID == "" ||
+			fmt.Sprintf("%s:%d", r.ClientIP, r.ClientPort) != c.LocalAddr().String() ||
+			fmt.Sprintf("%s:%d", r.LocalIP, r.LocalPort) != c.RemoteAddr().String() ||
+			r.OutIP != "" || r.OutPort != 0 || r.Status != 0 || r.Proto != "" {
+			t.Errorf("unexpected rejection: %+v", r)
+		}
+		return true
+	}))
+	if n != 1 || s.Dashboard().Stats.Snapshot().Requests != 0 {
+		t.Fatalf("expected one rejection and zero requests, got %d records", n)
+	}
+}
+
 func TestKeepAliveLimit(t *testing.T) {
 	for _, which := range []string{"client", "dest"} {
 		t.Run(which, func(t *testing.T) {
@@ -87,6 +113,42 @@ func TestKeepAliveLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectFinalReplyAfterClientFIN(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	check(t, err)
+	defer ln.Close()
+	go func() {
+		up, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer up.Close()
+		up.SetDeadline(time.Now().Add(3 * time.Second))
+		data, err := io.ReadAll(up)
+		if err == nil && string(data) == "early and late" {
+			io.WriteString(up, "final reply")
+		}
+	}()
+	dst := ln.Addr()
+	cfg := testConfig(t, int(addr(dst).Port()))
+	s, stop := start(t, cfg)
+	c := dial(t, s, "http").(*net.TCPConn)
+	br := bufio.NewReader(c)
+	fmt.Fprintf(c, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\nearly", dst, dst)
+	readResponse(t, br, 200)
+	_, err = io.WriteString(c, " and late")
+	check(t, err)
+	check(t, c.CloseWrite())
+	expect(t, br, "final reply")
+	stop()
+	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, _ []byte) bool {
+		if r.Result != "OK" || r.BytesDown != 11 {
+			t.Errorf("unexpected CONNECT log: %+v", r)
+		}
+		return true
+	}))
 }
 
 func TestShutdownAndIdle(t *testing.T) {

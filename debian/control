@@ -3,7 +3,7 @@ Section: net
 Priority: optional
 Maintainer: KuronekoServer <mirrors@krnk.org>
 Build-Depends: debhelper-compat (= 13),
-               golang-1.27-go (>= 1.27.0),
+               golang-1.27-go (>= 1.27.0) <!pkg.kproxy.github>,
                tzdata
 Standards-Version: 4.7.4
 Rules-Requires-Root: no

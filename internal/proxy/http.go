@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -173,6 +174,16 @@ func (w streamWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Consume any early tunnel bytes, then read the hijacked socket directly.
+// Reading a FIN through net/http's request reader cancels the request context
+// while the handler is still running, discarding the backend's final reply.
+func tunnelInput(buffered *bufio.Reader, socket io.Reader) io.Reader {
+	if n := buffered.Buffered(); n > 0 {
+		return io.MultiReader(io.LimitReader(buffered, int64(n)), socket)
+	}
+	return socket
+}
+
 func (x *session) connect(w http.ResponseWriter, r *http.Request) {
 	dst, err := x.server.dialer.Dial(x.ctx, x.record.DestHost, x.record.DestPort)
 	if err != nil {
@@ -194,8 +205,7 @@ func (x *session) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		x.record.Status = 200
-		// Buffered early TLS bytes belong to the tunnel.
-		x.relay(rw.Reader, c, x.ci.close, dst)
+		x.relay(tunnelInput(rw.Reader, c), c, x.ci.close, dst)
 		return
 	}
 	x.record.Status = 200
@@ -317,7 +327,7 @@ func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, up
 				if err != nil {
 					x.failure(guard.ClientClosed, err)
 				} else {
-					x.relay(rw.Reader, c, x.ci.close, back)
+					x.relay(tunnelInput(rw.Reader, c), c, x.ci.close, back)
 				}
 				return errSwitched
 			}

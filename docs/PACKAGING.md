@@ -1,6 +1,22 @@
-# kproxy の Ubuntu PPA 配布
+# kproxy の GitHub Releases と Ubuntu PPA 配布
 
-現在は公開準備中です。`ppa:OWNER/kproxy` の `OWNER` と PPA 名は例です。実際の宛先は GitHub の `LAUNCHPAD_PPA` で設定します。
+## GitHub Releases
+
+[GitHub Release](../.github/workflows/release.yml) は master の push・PR で公開前のビルドを行い、`v*` タグの push で再検証・ビルド・証明・公開を行います。タグは `v0.1.0` 形式の数字3組だけを受け付けます。通常の CI と別に起動するため、タグの対象は以下の検査が完了したコミットに限定してください。
+
+1. **CI** で checks、race、integration、load、linux の両アーキテクチャ、govulncheck が成功していることを確認します。integration は curl の対応機能をログに出し、HTTP/3 CONNECT は常に Go クライアントでも検査します。両試験のネットワークは Linux の名前空間内の lo のみです。上流の `11.0.0.1/32` はローカル経路で、ホストのインターフェースには割り当てません。上流に許可するのは試験中に確保したポートのみです。実バイナリの `deny_private_destinations` は有効です。
+2. **load** のジョブサマリーで 48 並列・計 5,760 件のプロトコル別 p99 と失敗数を確認します。失敗率の上限は各 0.1%、ピーク RSS は 256 MiB です。アイドル接続の期限後に接続・セッションは 0、goroutine 増加は 3 以内、FD 増加はログファイル 1 本分までとします。ヘッダー未完了の 64 接続を保持し、超過 16 件が拒否される間も別 IP の HTTP 要求が 1 秒以内に成功することを検査します。この値は同一ランナー内の回帰試験用です。実運用の収容数は別途計測してください。
+3. **Ubuntu package** で既存の PPA ソースからの再ビルド・lintian・インストール・更新・削除が成功していることを確認します。**GitHub Release** では verify、build (amd64 / arm64)、checksums が成功し、`kproxy-release` に tar.gz 2 個、.deb 2 個、`SHA256SUMS` があることを確認します。タグ前は attest と publish がスキップされます。初回以降はプレビュー版番号もリリースに合わせて更新してください。
+
+[配布用ビルド](../packaging/build-release.sh) は Ubuntu 24.04 の x64 と Arm64 ランナーで各ネイティブ版を作ります。`ubuntu-24.04-arm` が利用できない場合は、組織のランナー設定または同等の Arm64 ランナーを用意してから公開してください。両形式で展開後の `kproxy version` を検査します。GitHub 用 .deb は `pkg.kproxy.github` ビルドプロファイルで setup-go の最新安定版を使い、dpkg 管理外の Go に Debian のソースパッケージ名を付けません。通常の PPA では従来どおり Ubuntu パッケージの Go を使い、`Static-Built-Using` にそのソースと版を記録します。
+
+GitHub の .deb は系列を分けず、最初の Debian リビジョンを `0.1.0-1` とします。PPA は系列ごとに別のソースを登録するため `0.1.0-0ppa1~noble1` のように系列名を含めます。同じ upstream 版では `-1` の方が新しい扱いになるため、GitHub 版から同じ版の PPA に自動で切り替わることはありません。
+
+タグ後は自動発行の `GITHUB_TOKEN` と OIDC で 5 ファイルにビルド証明を付け、同一の Actions 成果物から正式公開します。追加の secret は不要です。公開後に [README の検証・導入手順](../README.md) で、`gh attestation verify` のリポジトリ、ワークフロー、タグと SHA-256 を照合してください。PPA は別ワークフローです。未設定時は configuration の notice と upload のスキップを確認します。
+
+## Ubuntu PPA
+
+PPA は公開準備中です。`ppa:OWNER/kproxy` の `OWNER` と PPA 名は例です。実際の宛先は GitHub の `LAUNCHPAD_PPA` で設定します。
 
 ## 配布の流れ
 
