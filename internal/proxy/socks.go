@@ -119,12 +119,8 @@ func (s *Server) socks(raw *trackedConn) {
 		deny(2, r, nil)
 		return
 	}
-	if buf[1] != 1 {
-		x.record.Method = map[byte]string{2: "BIND", 3: "UDP ASSOCIATE"}[buf[1]]
-		deny(7, guard.MethodDenied, nil)
-		return
-	}
-	x.record.Method = "CONNECT"
+	cmd := buf[1]
+	x.record.Method = map[byte]string{1: "CONNECT", 2: "BIND", 3: "UDP ASSOCIATE"}[cmd]
 	var host string
 	switch buf[3] {
 	case 1, 4:
@@ -155,6 +151,11 @@ func (s *Server) socks(raw *trackedConn) {
 		return
 	}
 	if !read(2) {
+		return
+	}
+	// Closing with unread address bytes can reset TCP and lose the denial.
+	if cmd != 1 {
+		deny(7, guard.MethodDenied, nil)
 		return
 	}
 	port := int(binary.BigEndian.Uint16(buf[:2]))

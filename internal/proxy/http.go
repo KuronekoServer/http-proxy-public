@@ -187,6 +187,10 @@ func tunnelInput(buffered *bufio.Reader, socket io.Reader) io.Reader {
 func (x *session) connect(w http.ResponseWriter, r *http.Request) {
 	dst, err := x.server.dialer.Dial(x.ctx, x.record.DestHost, x.record.DestPort)
 	if err != nil {
+		if x.ctx.Err() != nil {
+			x.failure(guard.ClientClosed, x.ctx.Err())
+			return
+		}
 		x.reject(w, r, reasonOf(err, guard.ConnectFailed), err)
 		return
 	}
@@ -222,8 +226,13 @@ type uploadBody struct {
 	x *session
 }
 
+type clientReadError struct{ error }
+
 func (b uploadBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = clientReadError{err}
+	}
 	if n > 0 {
 		if l := b.x.limiter; l != nil {
 			if e := l.WaitN(b.x.ctx, n); e != nil {
@@ -232,6 +241,26 @@ func (b uploadBody) Read(p []byte) (int, error) {
 		}
 		b.x.active.Up.Add(int64(n))
 		b.x.server.stats.BytesUp.Add(int64(n))
+	}
+	return n, err
+}
+
+// ReverseProxy collapses body copy errors into http.ErrAbortHandler (or
+// returns without panicking outside net/http). Record the failing endpoint
+// while the original error and request context are still available.
+type forwardBody struct {
+	io.ReadCloser
+	x *session
+}
+
+func (b forwardBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		if b.x.ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			b.x.failure(guard.ClientClosed, err)
+		} else {
+			b.x.failure(guard.UpstreamError, err)
+		}
 	}
 	return n, err
 }
@@ -249,7 +278,14 @@ func (w forwardWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 func (w forwardWriter) Write(b []byte) (int, error) {
-	return (meteredWriter{w.x, w.ResponseWriter, &w.x.active.Down, &w.x.server.stats.BytesDown}).Write(b)
+	n, err := (meteredWriter{w.x, w.ResponseWriter, &w.x.active.Down, &w.x.server.stats.BytesDown}).Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		w.x.failure(guard.ClientClosed, err)
+	}
+	return n, err
 }
 
 func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, upgrade bool) {
@@ -332,6 +368,7 @@ func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, up
 				return errSwitched
 			}
 			x.record.Status = res.StatusCode
+			res.Body = forwardBody{res.Body, x}
 			return nil
 		},
 		ErrorHandler: func(_ http.ResponseWriter, _ *http.Request, err error) {
@@ -342,21 +379,14 @@ func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, up
 			if x.record.Result == string(guard.DestRateLimited) {
 				reason = guard.DestRateLimited
 			}
-			if reason != guard.DestRateLimited && errors.Is(err, context.Canceled) {
+			var readErr clientReadError
+			if reason != guard.DestRateLimited && (x.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.As(err, &readErr)) {
 				x.failure(guard.ClientClosed, err)
 				return
 			}
 			x.reject(w, r, reason, err)
 		},
 	}
-	defer func() {
-		if v := recover(); v != nil {
-			if v == http.ErrAbortHandler {
-				x.failure(guard.UpstreamError, http.ErrAbortHandler)
-			}
-			panic(v)
-		}
-	}()
 	rp.ServeHTTP(forwardWriter{w, x}, r)
 	if cfg.SuppressVersion && !switched {
 		w.Header().Del("Server")

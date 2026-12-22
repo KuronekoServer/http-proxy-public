@@ -47,16 +47,10 @@ func (f *fixture) verify(t *testing.T, want []event) {
 			if socket(r.LocalIP, r.LocalPort) != local[r.Listener] {
 				t.Errorf("bad listener tuple: %s", line)
 			}
-			i := slices.Index(want, got)
-			// curl can reset a CONNECT stream after reading the entire HTTPS
-			// response. Require the exact two observed tuples and bidirectional
-			// traffic even if the client didn't wait for the tunnel's FIN.
-			if i < 0 && got.method == "CONNECT" && got.dest == f.tlsUp && got.result == "CLIENT_CLOSED" &&
-				r.BytesUp > 0 && r.BytesDown > 0 {
-				t.Logf("%s: client closed after HTTPS response", got.proto)
-				got.result = "OK"
-				i = slices.Index(want, got)
+			if got.method == "CONNECT" && (r.BytesUp == 0 || r.BytesDown == 0 || r.Error != "") {
+				t.Errorf("incomplete tunnel: %s", line)
 			}
+			i := slices.Index(want, got)
 			if i < 0 {
 				t.Errorf("unexpected record: %s", line)
 				continue

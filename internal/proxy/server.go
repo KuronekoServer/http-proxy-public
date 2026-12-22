@@ -377,7 +377,9 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 	case <-drain.Done():
 	}
 	// HTTP Shutdown doesn't own hijacked sockets or SOCKS clients.
-	for s.guard.GlobalConns() > 0 && drain.Err() == nil {
+	// A handler can close its socket just before it finalizes the log.
+	// Let it unregister during the grace period before forcing SHUTDOWN.
+	for (s.guard.GlobalConns() > 0 || s.active.Load() > 0) && drain.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
 	}
 	s.stopping.Store(true)

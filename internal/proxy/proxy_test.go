@@ -323,7 +323,9 @@ func TestSOCKS(t *testing.T) {
 			c.Write(binary.BigEndian.AppendUint16(msg, target.Port()))
 			reply := make([]byte, 10)
 			_, err := io.ReadFull(c, reply)
-			check(t, err)
+			if err != nil {
+				t.Fatalf("%s command %d: %v", name, cmd, err)
+			}
 			if cmd == 1 {
 				if reply[1] != 0 {
 					t.Fatal(reply)
