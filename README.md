@@ -8,6 +8,27 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 - 送受両側の IP とポートを記録する日次ログ、SHA-256 ハッシュチェーン、CSV・テキスト・元の JSONL 出力
 - Go バイナリに埋め込まれた管理画面。フロントエンドのビルドや外部 CDN は不要です。
 
+## aptでインストール (Ubuntu PPA)
+
+PPA は公開準備中です。公開後、`OWNER` を実際の Launchpad アカウント名またはチーム名に置き換えてください。PPA 名が異なる場合は `kproxy` の部分も変更します。
+
+```sh
+sudo apt install software-properties-common
+sudo add-apt-repository ppa:OWNER/kproxy
+sudo apt update
+sudo apt install kproxy
+sudoedit /etc/kproxy/config.yaml
+```
+
+インストール直後はサービスが無効で停止しています。設定例は HTTP と SOCKS5 をループバックに限定し、管理画面を無効にしています。`server.abuse_contact`、運営者名、リスナー、`acl.allow_client_cidrs` を確認してください。許可リストを空にすると全利用元が許可されます。設定後に起動します。
+
+```sh
+sudo systemctl enable --now kproxy
+systemctl status kproxy
+```
+
+ログは `/var/log/kproxy`、BAN は `/var/lib/kproxy/bans.json` に保存します。`apt remove` では両方が残り、**`apt purge` では証跡を含めて削除されます**。[PPA の構築と検証](docs/PACKAGING.md)も参照してください。
+
 ## ビルドと起動
 
 Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。
@@ -106,7 +127,9 @@ dashboard:
 - ログ保存先は1プロセスで使用し、空き容量と書き込みエラーを監視してください。停止には SIGTERM または Ctrl+C を使います。
 - 日本で公開プロキシを運営する場合、提供形態によって **電気通信事業の届出**などが必要になることがあります。ログの保全・開示は通信の秘密に配慮し、捜査関係事項照会や令状などの法的手続に沿って判断してください。運用開始前や照会対応時は管轄の総合通信局や電気通信・個人情報に詳しい弁護士へ確認してください。 [電気通信事業法](https://laws.e-gov.go.jp/law/359AC0000000086) · [e-Gov の届出案内](https://shinsei.e-gov.go.jp/recept/procedure/lists/procedureInformation?gtaTetCd=145181GA00001) · [刑事訴訟法](https://laws.e-gov.go.jp/law/323AC0000000131)
 
-### systemd
+### systemd（手動ビルドの場合）
+
+PPA 版には専用のユニットが含まれます。以下は手動でビルドしたバイナリ向けの手順です。
 
 専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。書き込み先は `/var/lib/kproxy` です。設定例の相対パス `logs` と `bans.json` はこのディレクトリを基準にします。
 

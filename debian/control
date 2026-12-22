@@ -1,0 +1,24 @@
+Source: kproxy
+Section: net
+Priority: optional
+Maintainer: KuronekoServer <mirrors@krnk.org>
+Build-Depends: debhelper-compat (= 13),
+               golang-1.27-go (>= 1.27.0),
+               tzdata
+Standards-Version: 4.7.4
+Rules-Requires-Root: no
+Homepage: https://github.com/KuronekoServer/http-proxy-public
+Vcs-Git: https://github.com/KuronekoServer/http-proxy-public.git
+Vcs-Browser: https://github.com/KuronekoServer/http-proxy-public
+
+Package: kproxy
+Architecture: any
+Depends: ${misc:Depends}, adduser, ca-certificates, tzdata
+Static-Built-Using: ${go:Static-Built-Using}
+Description: forward proxy for HTTP, HTTP/2, HTTP/3 and SOCKS5
+ kproxy provides client and destination access controls, connection and
+ bandwidth limits, automatic bans and verifiable access logs. It includes
+ an optional Japanese administration dashboard.
+ .
+ The service is disabled on installation. The default configuration accepts
+ only local connections.

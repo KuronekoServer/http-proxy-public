@@ -1,0 +1,83 @@
+name: Ubuntu package
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo add-apt-repository -y ppa:longsleep/golang-backports
+          sudo apt-get update
+          apt-cache policy golang-1.27-go
+          sudo apt-get install -y build-essential debhelper golang-1.27-go lintian man-db python3-yaml tzdata
+          /usr/lib/go-1.27/bin/go version
+      - name: Build unsigned source package
+        run: |
+          export PATH="/usr/lib/go-1.27/bin:$PATH"
+          source /etc/os-release
+          bash packaging/ppa/build-source.sh 0.1.0 "$VERSION_CODENAME"
+      - name: Rebuild the extracted source and run lintian
+        working-directory: dist/ppa
+        run: |
+          dpkg-source -x kproxy_*.dsc source
+          test -s source/vendor/modules.txt
+          (cd source && dpkg-buildpackage -b -us -uc)
+          lintian --fail-on error kproxy_*_source.changes kproxy_*_amd64.changes
+      - name: Check installation and disabled service
+        working-directory: dist/ppa
+        run: |
+          sudo apt-get install -y ./kproxy_*_amd64.deb
+          kproxy version
+          test "$(kproxy version)" = "kproxy 0.1.0"
+          systemd-analyze verify kproxy.service
+          test "$(systemctl is-enabled kproxy.service)" = disabled
+          test "$(systemctl is-active kproxy.service)" = inactive
+          dpkg-query -W -f='${Conffiles}\n' kproxy | grep -F /etc/kproxy/config.yaml
+          for dir in /var/log/kproxy /var/lib/kproxy; do
+            test "$(stat -c '%U:%G:%a' "$dir")" = kproxy:kproxy:750
+          done
+          sudo -u kproxy kproxy logs verify -config /etc/kproxy/config.yaml
+          /usr/bin/python3 - <<'PY'
+          import yaml
+          with open('/etc/kproxy/config.yaml') as f:
+              config = yaml.safe_load(f)
+          assert config['listen'] == {
+              'http': ['127.0.0.1:8080'], 'socks5': ['127.0.0.1:1080'],
+              'https': [], 'http3': [], 'socks5_tls': []
+          }
+          assert config['acl']['allow_client_cidrs'] == ['127.0.0.1/32', '::1/128']
+          assert config['dashboard']['enabled'] is False
+          assert config['tls'] == {'cert_file': '/etc/kproxy/cert.pem', 'key_file': '/etc/kproxy/key.pem'}
+          assert config['log']['dir'] == '/var/log/kproxy'
+          assert config['autoban']['state_file'] == '/var/lib/kproxy/bans.json'
+          PY
+      - name: Check stopped and running reinstalls, removal and purge
+        working-directory: dist/ppa
+        run: |
+          sudo dpkg -i ./kproxy_*_amd64.deb
+          test "$(systemctl is-active kproxy.service)" = inactive
+          sudo systemctl start kproxy.service
+          pid=$(systemctl show -p MainPID --value kproxy.service)
+          test "$pid" -gt 0
+          sudo dpkg -i ./kproxy_*_amd64.deb
+          systemctl is-active --quiet kproxy.service
+          test "$(systemctl show -p MainPID --value kproxy.service)" != "$pid"
+          test "$(systemctl is-enabled kproxy.service)" = disabled
+          sudo -u kproxy touch /var/log/kproxy/keep /var/lib/kproxy/keep
+          sudo dpkg --remove kproxy
+          for dir in /var/log/kproxy /var/lib/kproxy; do sudo test -f "$dir/keep"; done
+          sudo dpkg --purge kproxy
+          for dir in /var/log/kproxy /var/lib/kproxy; do sudo test ! -e "$dir"; done

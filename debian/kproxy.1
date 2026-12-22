@@ -1,0 +1,42 @@
+.TH KPROXY 1 "December 2026" "kproxy" "User Commands"
+.SH NAME
+kproxy \- run an HTTP and SOCKS5 forward proxy
+.SH SYNOPSIS
+.B kproxy serve
+.RB [ \-config " file" ]
+.br
+.B kproxy version
+.br
+.B kproxy hash-password
+.br
+.B kproxy logs
+.RB { search | export | verify }
+.RB [ \-config " file" ]
+.RI [ options ]
+.SH DESCRIPTION
+.B serve
+starts the proxy. Without an explicit command this is the default.
+The default configuration file is config.yaml in the current directory.
+The packaged service explicitly uses /etc/kproxy/config.yaml.
+.PP
+.B version
+prints the upstream version.
+.B hash-password
+reads a password from standard input and prints a bcrypt hash.
+.B logs
+searches, exports or verifies access records. Use
+.B \-h
+after a log subcommand for its options.
+.SH FILES
+.TP
+.I /etc/kproxy/config.yaml
+Set the abuse contact, listeners and client access rules before enabling
+the service. An empty allow_client_cidrs list allows all clients.
+.TP
+.I /var/lib/kproxy/bans.json
+Persistent bans.
+.TP
+.I /var/log/kproxy/
+Access and audit logs. Package purge deletes this directory and the bans.
+.SH SEE ALSO
+.BR systemctl (1)

@@ -1,0 +1,85 @@
+name: Release Ubuntu PPA
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  configuration:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          HAS_KEY: ${{ secrets.PPA_GPG_PRIVATE_KEY != '' }}
+          HAS_PASSPHRASE: ${{ secrets.PPA_GPG_PASSPHRASE != '' }}
+          HAS_PPA: ${{ vars.LAUNCHPAD_PPA != '' }}
+        run: |
+          if [[ "$HAS_KEY" == true && "$HAS_PASSPHRASE" == true && "$HAS_PPA" == true ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping PPA upload. Set both PPA_GPG_PRIVATE_KEY and PPA_GPG_PASSPHRASE secrets and the LAUNCHPAD_PPA variable."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  upload:
+    needs: configuration
+    if: needs.configuration.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Build all source packages before importing the key
+        env:
+          LAUNCHPAD_PPA: ${{ vars.LAUNCHPAD_PPA }}
+        run: |
+          set -euo pipefail
+          [[ $LAUNCHPAD_PPA =~ ^ppa:[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$ ]]
+          sudo apt-get update
+          sudo apt-get install -y debhelper devscripts dput gnupg
+          bash packaging/ppa/build-source.sh "${GITHUB_REF_NAME#v}" --ref "$GITHUB_SHA"
+      - name: Sign sources and upload to Launchpad
+        working-directory: dist/ppa
+        env:
+          PPA_GPG_PRIVATE_KEY: ${{ secrets.PPA_GPG_PRIVATE_KEY }}
+          PPA_GPG_PASSPHRASE: ${{ secrets.PPA_GPG_PASSPHRASE }}
+          LAUNCHPAD_PPA: ${{ vars.LAUNCHPAD_PPA }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d "$RUNNER_TEMP/kproxy-gpg.XXXXXXXX")
+          cleanup() {
+            gpgconf --kill all || true
+            rm -rf -- "$GNUPGHOME"
+          }
+          trap cleanup EXIT
+          gpg --batch --quiet --import <<< "$PPA_GPG_PRIVATE_KEY"
+          unset PPA_GPG_PRIVATE_KEY
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys '<mirrors@krnk.org>' |
+            awk -F: '$1 == "sec" { primary=1 } $1 == "fpr" && primary { print $10; primary=0 }')
+          [[ $fingerprint =~ ^[[:xdigit:]]{40,64}$ ]]
+          cat > "$GNUPGHOME/sign" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec gpg --batch --pinentry-mode loopback --passphrase-fd 3 "$@" 3<<< "$PPA_GPG_PASSPHRASE"
+          SH
+          chmod 700 "$GNUPGHOME/sign"
+          for changes in kproxy_*_source.changes; do
+            debsign -p"$GNUPGHOME/sign" -k"$fingerprint" "$changes"
+          done
+          unset PPA_GPG_PASSPHRASE
+          for changes in kproxy_*_source.changes; do
+            dput "$LAUNCHPAD_PPA" "$changes"
+          done

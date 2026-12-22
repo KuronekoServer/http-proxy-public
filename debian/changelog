@@ -1,0 +1,5 @@
+kproxy (0.1.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Initial Ubuntu PPA release.
+
+ -- KuronekoServer <mirrors@krnk.org>  Tue, 22 Dec 2026 12:00:00 +0900

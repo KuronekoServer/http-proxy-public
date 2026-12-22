@@ -1,0 +1,50 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: Apache-2.0
+include /usr/share/dpkg/pkg-info.mk
+
+export HOME := $(CURDIR)/.build/home
+export GOCACHE := $(CURDIR)/.build/cache
+export GOFLAGS := -mod=vendor
+export GOPROXY := off
+export GOTOOLCHAIN := local
+export GOWORK := off
+export CGO_ENABLED := 0
+GO := /usr/lib/go-1.27/bin/go
+VERSION_VAR := github.com/KuronekoServer/http-proxy-public/internal/version.Version
+DEST := debian/kproxy
+
+%:
+	dh $@
+
+override_dh_auto_clean:
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	mkdir -p $(HOME) $(GOCACHE)
+	$(GO) version
+	$(GO) build -mod=vendor -buildvcs=false -trimpath \
+		-ldflags "-buildid= -X $(VERSION_VAR)=$(DEB_VERSION_UPSTREAM)" \
+		-o .build/kproxy ./cmd/kproxy
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(GO) test ./...
+endif
+
+override_dh_auto_install:
+	install -Dm755 .build/kproxy $(DEST)/usr/bin/kproxy
+	mkdir -p $(DEST)/etc/kproxy
+	sed -e 's|^  dir: logs |  dir: /var/log/kproxy |' \
+	    -e 's|^  state_file: bans.json |  state_file: /var/lib/kproxy/bans.json |' \
+	    -e 's|^  cert_file: "" |  cert_file: /etc/kproxy/cert.pem |' \
+	    -e 's|^  key_file: "" |  key_file: /etc/kproxy/key.pem |' \
+	    config.example.yaml > $(DEST)/etc/kproxy/config.yaml
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start --restart-after-upgrade
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym
+
+override_dh_gencontrol:
+	dh_gencontrol -- -Vgo:Static-Built-Using="$$(dpkg-query -W -f='$${source:Package} (= $${source:Version})' golang-1.27-go)"

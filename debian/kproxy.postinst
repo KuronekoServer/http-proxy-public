@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd kproxy >/dev/null; then
+        adduser --system --group --home /var/lib/kproxy --no-create-home kproxy
+    fi
+    install -d -o kproxy -g kproxy -m 0750 /var/lib/kproxy /var/log/kproxy
+    if [ -z "$2" ]; then
+        echo "kproxy is disabled. Edit /etc/kproxy/config.yaml (server.abuse_contact, ACLs, listeners),"
+        echo "then run: systemctl enable --now kproxy"
+    fi
+fi
+
+#DEBHELPER#
