@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
@@ -51,63 +52,191 @@ func TestConnectDialFailure(t *testing.T) {
 	}
 }
 
-// Cancel after the upstream read but before the relay starts its next
-// write. Previously the bandwidth limiter returned context.Canceled here
-// and the download copy reported an upstream error.
-type cancelOnSecondRead struct {
-	net.Conn
-	cancel context.CancelFunc
-	reads  int
-}
-
-func (c *cancelOnSecondRead) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p[:min(4, len(p))])
-	c.reads++
-	if c.reads == 2 {
-		c.cancel()
-	}
-	return n, err
-}
-
-func TestRelayCanceledAfterExchange(t *testing.T) {
-	t.Run("last-read", func(t *testing.T) { testRelayCancel(t, "late", "OK") })
-	t.Run("queued-data", func(t *testing.T) { testRelayCancel(t, "late!", "CLIENT_CLOSED") })
-}
-
-func testRelayCancel(t *testing.T, data, result string) {
+func relaySession(t *testing.T) *session {
+	t.Helper()
 	s, err := newServer(testConfig(t, 443), nil)
 	check(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	ci := &connection{client: netip.MustParseAddrPort("127.0.0.1:1234")}
 	x := s.begin(ctx, ci, "HTTP/2.0", "CONNECT", "example.org:443", true)
-	defer s.stats.Unregister(x.active)
-	client, in := net.Pipe()
-	defer client.Close()
-	upstream, out := net.Pipe()
-	defer upstream.Close()
-	check(t, client.SetDeadline(time.Now().Add(4*time.Second)))
-	check(t, upstream.SetDeadline(time.Now().Add(4*time.Second)))
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		x.relay(in, in, func() { in.Close() }, &cancelOnSecondRead{Conn: out, cancel: cancel})
-	}()
-	_, err = io.WriteString(client, "ping")
-	check(t, err)
-	expect(t, upstream, "ping")
-	_, err = io.WriteString(upstream, "pong")
-	check(t, err)
-	expect(t, client, "pong")
-	_, err = io.WriteString(upstream, data)
-	check(t, err)
-	select {
-	case <-done:
-	case <-time.After(4 * time.Second):
-		t.Fatal("relay did not exit")
+	t.Cleanup(func() { s.stats.Unregister(x.active) })
+	return x
+}
+
+func checkRelay(t *testing.T, x *session, result string, up, down int64) {
+	t.Helper()
+	if x.record.Result != result || (result == "OK" && x.record.Error != "") ||
+		x.active.Up.Load() != up || x.active.Down.Load() != down ||
+		x.server.stats.BytesUp.Load() != up || x.server.stats.BytesDown.Load() != down {
+		t.Fatalf("want %s up=%d down=%d, got %s error=%q up=%d down=%d totals=%d/%d",
+			result, up, down, x.record.Result, x.record.Error, x.active.Up.Load(), x.active.Down.Load(),
+			x.server.stats.BytesUp.Load(), x.server.stats.BytesDown.Load())
 	}
-	if x.record.Result != result || (result == "OK" && x.record.Error != "") || x.active.Up.Load() != 4 || x.active.Down.Load() != 4 {
-		t.Fatalf("result=%s error=%q up=%d down=%d", x.record.Result, x.record.Error, x.active.Up.Load(), x.active.Down.Load())
+}
+
+type halfClosePipe struct {
+	net.Conn
+	fin chan struct{}
+}
+
+func (p halfClosePipe) CloseWrite() error {
+	close(p.fin)
+	return nil
+}
+
+// Model a stream writer accepting bytes but failing to flush to a departed
+// client. The trailing record must not change the result of the exchange.
+type trailingWriter struct {
+	io.Writer
+	trailing int
+}
+
+func (w *trailingWriter) Write(p []byte) (int, error) {
+	if len(p) == 24 {
+		return w.trailing, io.ErrClosedPipe
+	}
+	return w.Writer.Write(p)
+}
+
+func TestRelayTrailingRecord(t *testing.T) {
+	for _, n := range []int{0, 24} {
+		t.Run(fmt.Sprintf("accepted-%d", n), func(t *testing.T) {
+			x := relaySession(t)
+			client, in := net.Pipe()
+			defer client.Close()
+			upstream, out := net.Pipe()
+			defer upstream.Close()
+			backend := halfClosePipe{out, make(chan struct{})}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				x.relay(in, &trailingWriter{in, n}, func() { in.Close() }, backend)
+			}()
+			_, err := io.WriteString(client, "ping")
+			check(t, err)
+			expect(t, upstream, "ping")
+			_, err = io.WriteString(upstream, "pong")
+			check(t, err)
+			expect(t, client, "pong")
+			check(t, client.Close())
+			select {
+			case <-backend.fin: // END_STREAM was relayed before the trailing write.
+			case <-x.ctx.Done():
+				t.Fatal("missing half-close")
+			}
+			_, err = upstream.Write(make([]byte, 24))
+			check(t, err)
+			select {
+			case <-done:
+			case <-x.ctx.Done():
+				t.Fatal("relay did not exit")
+			}
+			checkRelay(t, x, "OK", 4, 4+int64(n))
+		})
+	}
+}
+
+func TestRelayFirstEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, reply, result string
+	}{
+		{"empty", "", "", "CLIENT_CLOSED"},
+		{"upload-only", "ping", "", "CLIENT_CLOSED"},
+		{"download-only", "", "pong", "CLIENT_CLOSED"},
+		{"final-reply", "ping", "pong", "OK"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := relaySession(t)
+			upstream, out := net.Pipe()
+			defer upstream.Close()
+			backend := halfClosePipe{out, make(chan struct{})}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				x.relay(strings.NewReader(tc.request), io.Discard, func() {}, backend)
+			}()
+			expect(t, upstream, tc.request)
+			select {
+			case <-backend.fin:
+			case <-x.ctx.Done():
+				t.Fatal("missing half-close")
+			}
+			if tc.reply != "" {
+				_, err := io.WriteString(upstream, tc.reply)
+				check(t, err)
+			}
+			check(t, upstream.Close()) // A later clean origin EOF cannot win.
+			<-done
+			checkRelay(t, x, tc.result, int64(len(tc.request)), int64(len(tc.reply)))
+		})
+	}
+	for _, tc := range []struct{ name, result string }{
+		{"origin-eof-first", "OK"},
+		{"canceled-before-origin-eof", "CLIENT_CLOSED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := relaySession(t)
+			client, in := net.Pipe()
+			defer client.Close()
+			upstream, out := net.Pipe()
+			if tc.name == "canceled-before-origin-eof" {
+				x.cancel() // The callback need not run before Read returns EOF.
+			}
+			check(t, upstream.Close())
+			x.relay(in, in, func() { in.Close() }, out)
+			checkRelay(t, x, tc.result, 0, 0)
+		})
+	}
+}
+
+type failedWriteConn struct{ net.Conn }
+
+func (failedWriteConn) Write([]byte) (int, error) { return 0, syscall.ECONNRESET }
+
+func TestRelayWriteFailure(t *testing.T) {
+	t.Run("client-eof-with-final-bytes", func(t *testing.T) {
+		x := relaySession(t)
+		upstream, out := net.Pipe()
+		defer upstream.Close()
+		// Read returns data and EOF together. The subsequent failed write
+		// must neither replace the client EOF nor count the unwritten data.
+		in := iotest.DataErrReader(strings.NewReader("ping"))
+		x.relay(in, io.Discard, func() {}, failedWriteConn{out})
+		checkRelay(t, x, "CLIENT_CLOSED", 0, 0)
+	})
+	for _, tc := range []struct{ name, result string }{
+		{"origin", "ERR_UPSTREAM"},
+		{"client", "CLIENT_CLOSED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := relaySession(t)
+			client, in := net.Pipe()
+			defer client.Close()
+			upstream, out := net.Pipe()
+			defer upstream.Close()
+			if tc.name == "origin" {
+				out = failedWriteConn{out}
+			} else {
+				in = failedWriteConn{in}
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				x.relay(in, in, func() { in.Close() }, out)
+			}()
+			src := client
+			if tc.name == "client" {
+				src = upstream
+			}
+			_, err := io.WriteString(src, "data")
+			check(t, err)
+			<-done
+			checkRelay(t, x, tc.result, 0, 0)
+			if x.record.Error != syscall.ECONNRESET.Error() {
+				t.Fatalf("lost first error: %q", x.record.Error)
+			}
+		})
 	}
 }
 
@@ -191,7 +320,10 @@ func TestConnectTermination(t *testing.T) {
 			{"reset-after-reply", "OK"},
 			{"abort-before-reply", "CLIENT_CLOSED"},
 			{"upstream-reset", "ERR_UPSTREAM"},
-			{"abort-during-reply", "CLIENT_CLOSED"},
+			{"upstream-reset-after-reply", "ERR_UPSTREAM"},
+			// Deliberate change: even a mid-transfer client abort is OK
+			// after two-way traffic. Tunnels cannot prove completion.
+			{"abort-during-reply", "OK"},
 		} {
 			t.Run(proto+"/"+tc.name, func(t *testing.T) {
 				ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -217,7 +349,12 @@ func TestConnectTermination(t *testing.T) {
 				switch tc.name {
 				case "abort-before-reply":
 					reset()
-				case "upstream-reset":
+				case "upstream-reset", "upstream-reset-after-reply":
+					if tc.name == "upstream-reset-after-reply" {
+						_, err = io.WriteString(up, "pong")
+						check(t, err)
+						expect(t, in, "pong")
+					}
 					check(t, up.SetLinger(0))
 					check(t, up.Close())
 				case "abort-during-reply":

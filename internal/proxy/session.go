@@ -5,7 +5,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -124,36 +123,6 @@ func (w meteredWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// io.Copy returns a single error for both endpoints. Keep track of whether
-// there was a chunk in flight when the destination failed.
-type relayWriter struct {
-	meteredWriter
-	failed bool
-}
-
-func (w *relayWriter) Write(p []byte) (int, error) {
-	// A read can return buffered data after stream cancellation. Don't start
-	// another write (or blame the bandwidth limiter for the cancellation).
-	if err := w.x.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := w.meteredWriter.Write(p)
-	w.failed = err != nil || n != len(p)
-	return n, err
-}
-
-func (x *session) copy(dst io.Writer, src io.Reader, up bool) (err error, writeFailed bool) {
-	buf := buffers{}.Get()
-	defer buffers{}.Put(buf)
-	w := relayWriter{meteredWriter: meteredWriter{x, dst, &x.active.Down, &x.server.stats.BytesDown}}
-	if up {
-		w.count, w.total = &x.active.Up, &x.server.stats.BytesUp
-	}
-	// Hide WriterTo (in particular TCP splice) to meter every chunk.
-	_, err = io.CopyBuffer(&w, struct{ io.Reader }{src}, buf)
-	return err, w.failed
-}
-
 func halfClose(w io.Writer) bool {
 	if c, ok := w.(interface{ CloseWrite() error }); ok {
 		return c.CloseWrite() == nil
@@ -161,82 +130,81 @@ func halfClose(w io.Writer) bool {
 	return false
 }
 
-// relay waits for both directions. A client FIN must still allow a final reply.
+// relay records the first observed end, even when a FIN leaves the other
+// direction open for a final reply. Closing both endpoints is a separate step.
 func (x *session) relay(in io.Reader, out io.Writer, abortClient func(), backend io.ReadWriteCloser) {
-	// Record the initiating event before closing either endpoint. The other
-	// copy may then report a local close, cancellation or stream reset.
-	var once sync.Once
+	var first sync.Once
 	var reason guard.Reason
 	var cause error
-	var pending net.Conn
-	abort := func(r guard.Reason, err error) {
-		once.Do(func() {
-			if r == guard.UpstreamError && (x.ctx.Err() != nil || errors.Is(err, context.Canceled)) {
-				r, err = guard.ClientClosed, context.Canceled
+	ended := func(side guard.Reason, err error) {
+		first.Do(func() {
+			// The cancellation callback may still be waiting to run.
+			if canceled := x.ctx.Err(); canceled != nil {
+				side, err = guard.ClientClosed, canceled
 			}
-			reason, cause = r, err
-			abortClient()
-			// A reset can land between two writes of a large response.
-			// Let the download reader observe queued data before Close
-			// discards it. Bound this check even for a keep-alive origin.
-			if r == guard.ClientClosed && x.active.StopReason() == "" && x.active.Down.Load() > 0 {
-				if c, ok := backend.(net.Conn); ok && c.SetDeadline(time.Now().Add(5*time.Millisecond)) == nil {
-					pending = c
+			reason, cause = side, err
+		})
+	}
+	closeBoth := sync.OnceFunc(func() {
+		abortClient()
+		backend.Close()
+	})
+	cancelRelay := func() {
+		ended(guard.ClientClosed, x.ctx.Err())
+		closeBoth()
+	}
+	stop := onCancel(x.ctx, cancelRelay)
+
+	pump := func(src io.Reader, dst meteredWriter, readSide, writeSide guard.Reason) {
+		buf := buffers{}.Get()
+		defer buffers{}.Put(buf)
+		for {
+			n, err := src.Read(buf)
+			if x.ctx.Err() != nil {
+				cancelRelay()
+				return
+			}
+			// Read can return the final bytes and EOF together. Record it
+			// before a write or half-close can trigger another event.
+			if err == io.EOF && readSide == guard.UpstreamError {
+				ended(guard.Success, nil)
+			} else if err != nil {
+				ended(readSide, err)
+			}
+			if n > 0 {
+				written, writeErr := dst.Write(buf[:n])
+				if writeErr == nil && written != n {
+					writeErr = io.ErrShortWrite
+				}
+				if writeErr != nil {
+					ended(writeSide, writeErr)
+					closeBoth()
 					return
 				}
 			}
-			backend.Close()
-		})
+			if err != nil {
+				if err != io.EOF || !halfClose(dst.dst) {
+					closeBoth()
+				}
+				return
+			}
+		}
 	}
-	stop := onCancel(x.ctx, func() { abort(guard.ClientClosed, x.ctx.Err()) })
 	upload := make(chan struct{})
 	go func() {
 		defer close(upload)
-		err, writeFailed := x.copy(backend, in, true)
-		switch {
-		case writeFailed:
-			abort(guard.UpstreamError, err)
-		case err != nil:
-			abort(guard.ClientClosed, err)
-		case !halfClose(backend):
-			abort(guard.Success, nil)
-		}
+		pump(in, meteredWriter{x, backend, &x.active.Up, &x.server.stats.BytesUp}, guard.ClientClosed, guard.UpstreamError)
 	}()
-	err, interrupted := x.copy(out, backend, false)
-	switch {
-	case interrupted:
-		abort(guard.ClientClosed, err)
-	case err != nil:
-		abort(guard.UpstreamError, err)
-	case !halfClose(out):
-		abort(guard.Success, nil)
-	}
-	if err != nil && pending != nil {
-		// abort has joined the first closer. Only this goroutine reads
-		// the origin. Data beyond the read racing cancellation proves
-		// the origin was still sending. Never forward or count this byte.
-		if !interrupted && errors.Is(err, context.Canceled) {
-			var b [1]byte
-			if n, _ := pending.Read(b[:]); n > 0 {
-				interrupted = true
-			}
-		}
-		pending.Close()
-	}
+	pump(backend, meteredWriter{x, out, &x.active.Down, &x.server.stats.BytesDown}, guard.UpstreamError, guard.ClientClosed)
 	<-upload
 	stop()
-	switch reason {
-	case guard.ClientClosed:
-		// CONNECT is opaque. A reset between chunks after a two-way
-		// exchange can be the client's normal way to end the tunnel.
-		// A failed downstream write is evidence of an interrupted reply,
-		// even if the request context was canceled first.
-		if interrupted {
-			x.failure(reason, err)
-		} else if err != nil && (x.active.Up.Load() == 0 || x.active.Down.Load() == 0) {
-			x.failure(reason, cause)
-		}
-	case guard.UpstreamError:
+
+	// Only the final counters include writes racing the first end. An opaque
+	// tunnel cannot distinguish a trailing alert from interrupted payload.
+	if reason == guard.ClientClosed && x.active.Up.Load() > 0 && x.active.Down.Load() > 0 {
+		return
+	}
+	if reason != guard.Success {
 		x.failure(reason, cause)
 	}
 }

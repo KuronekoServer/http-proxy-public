@@ -21,6 +21,7 @@ import (
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"golang.org/x/net/proxy"
+	"golang.org/x/time/rate"
 )
 
 type event struct {
@@ -198,14 +199,13 @@ func response(t *testing.T, br *bufio.Reader, code int, result string) {
 func TestIntegration(t *testing.T) {
 	f := start(t, false)
 	https := []string{"--proxy", "https://" + secure, "--proxy-insecure"}
-	want := []event{
-		f.curl(t, "http", "HTTP/1.1", false, "--proxy", "http://"+plain),
-		f.curl(t, "http", "HTTP/1.1", true, "--proxy", "http://"+plain),
-		f.curl(t, "https", "HTTP/1.1", false, https...),
-		f.curl(t, "https", "HTTP/1.1", true, https...),
-		f.curl(t, "socks5", "SOCKS5", false, "--socks5-hostname", socks),
-		f.tlsSOCKS(t),
-		f.h3(t),
+	type variant struct {
+		listener, proto string
+		options         []string
+	}
+	tunnels := []variant{
+		{"http", "HTTP/1.1", []string{"--proxy", "http://" + plain}},
+		{"https", "HTTP/1.1", https},
 	}
 	help, err := exec.Command("curl", "-q", "--help", "all").Output()
 	check(t, err)
@@ -216,11 +216,29 @@ func TestIntegration(t *testing.T) {
 		{"--proxy-http3", "HTTP3", "http3", "HTTP/3.0"},
 	} {
 		if bytes.Contains(help, []byte(item.option)) && bytes.Contains(version, []byte(item.feature)) {
-			want = append(want, f.curl(t, item.listener, item.proto, true, append(https, item.option)...))
+			tunnels = append(tunnels, variant{item.listener, item.proto, append(https, item.option)})
 		} else {
 			t.Logf("curl lacks %s, skipped curl variant", item.option)
 		}
 	}
+	want := []event{
+		f.curl(t, "http", "HTTP/1.1", false, "--proxy", "http://"+plain),
+		f.curl(t, "https", "HTTP/1.1", false, https...),
+	}
+	// Exercise both orders of TLS shutdown with fresh connections. At
+	// most seven dials per round keeps us below the 50/s destination limit.
+	const rounds = 30
+	pace := rate.NewLimiter(6, 1)
+	for range rounds {
+		check(t, pace.Wait(t.Context()))
+		for _, v := range tunnels {
+			want = append(want, f.curl(t, v.listener, v.proto, true, v.options...))
+		}
+		want = append(want,
+			f.curl(t, "socks5", "SOCKS5", false, "--socks5-hostname", socks),
+			f.tlsSOCKS(t), f.h3(t))
+	}
+	t.Logf("%d rounds, %d curl TLS CONNECT variants, %d successful requests expected", rounds, len(tunnels), len(want))
 	for _, e := range want {
 		c, err := netip.ParseAddrPort(e.client)
 		check(t, err)

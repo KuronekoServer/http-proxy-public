@@ -102,12 +102,12 @@ func start(t *testing.T, load bool) *fixture {
 	cfg.Limits.PerIPMaxConnections = 2
 	cfg.Limits.PerIPRequestRate = 0.01
 	cfg.Limits.PerIPRequestBurst = 10
+	// Only the repeated successful clients use .1. Load isolation uses
+	// .3 and .4, and the integration abuse checks use .5 through .7.
+	cfg.AutoBan.ExemptCIDRs = []string{"127.0.0.1/32"}
 	if load {
 		cfg.AutoBan.Enabled = false
 		cfg.Limits.PerIPMaxConnections = 64
-		// A worker can reconnect before its previous tunnel finishes closing.
-		// Exempt only the mixed workload. The isolation probe uses .3 and .4.
-		cfg.AutoBan.ExemptCIDRs = []string{"127.0.0.1/32"}
 		cfg.Limits.PerIPConnRate = 0
 		cfg.Limits.PerIPRequestRate = 0
 		cfg.Limits.PerDestConnRate = 0
