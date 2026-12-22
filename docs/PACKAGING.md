@@ -111,4 +111,4 @@ sudo -u kproxy kproxy logs verify -config /etc/kproxy/config.yaml
 
 `/etc/kproxy/config.yaml` は dpkg の conffile です。サービスは初回インストールでは起動も有効化もしません。更新時には稼働中の場合だけ再起動します。Jammy を含めて共通に使える `adduser --system --group` で専用アカウントを作ります。TLS を有効にするときは `/etc/kproxy/cert.pem` と `/etc/kproxy/key.pem` を用意し、秘密鍵の読み取りを root と kproxy グループに限定してください。
 
-`/var/log/kproxy` と `/var/lib/kproxy` は `kproxy:kproxy`、モード `0750` です。`apt remove kproxy` では設定、アクセスログ、監査ログ、BAN を保持します。**`apt purge kproxy` は両ディレクトリの内容をすべて削除します。** 証跡を退避してから実行してください。稼働中のログの自動削除は別途 `log.retention_days` に従います。詳細は [ログ運用ガイド](LOGGING.md) を参照してください。
+`/var/log/kproxy` と `/var/lib/kproxy` は `kproxy:kproxy`、モード `0750` です。`apt remove kproxy` では設定、アクセスログ、監査ログ、BAN を保持します。**`apt purge kproxy` は両ディレクトリの内容と dpkg が管理する設定を削除します。** 証跡を退避してから実行してください。`log.retention_days` による自動削除は日次アクセスログと対応するマニフェストに適用されます。管理監査ログの保管は別途設定します。詳細は [ログ運用ガイド](LOGGING.md) と [公開運用手順](DEPLOY.md) を参照してください。

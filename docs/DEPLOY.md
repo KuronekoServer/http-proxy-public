@@ -1,0 +1,592 @@
+# kproxy v0.1.0 公開運用手順
+
+Ubuntu 24.04 LTS の専用サーバーを使う例です。一般利用者に HTTPS プロキシを 8443/TCP、HTTP/3 プロキシを 8443/UDP で公開します。管理画面は 127.0.0.1:9090 に置き、SSH でアクセスします。コマンドは Bash 用です。例のホスト名、メールアドレス、利用方針の URL、検証端末の IP は実際の値に置き換えてください。
+
+## 1. サーバーと DNS
+
+- 小規模な試験公開は 2 vCPU、4 GiB RAM、40 GiB 程度の SSD を出発点にします。これは収容数の保証ではありません。TLS・QUIC の CPU 使用率、同時接続、回線の送受信、ログの実測量を見て増強します。ログ領域はピーク時の日次容量 × 保存日数に、監査ログ、調査用コピー、空き容量の余裕を足して確保します。
+- 公開 IPv4 と IPv6 をサーバーのインターフェースへ直接割り当てます。プロバイダーの NAT、ロードバランサー、CDN で接続元や外向きの発信元が書き換わると、ログと通報の IP・ポートの照合に追加の記録が必要です。1:1 NAT が必要ならインターフェースに現れない自身の公開 IP をすべて `server.self_addresses` に追加して自己転送を防ぎ、外向きの変換前後の IP・ポートと時刻を照合できる記録も確保します。
+- `server.visible_hostname` に使う名前の A・AAAA レコードを公開 IP へ向けます。DNS サービスの HTTP プロキシ機能は使わず、DNS のみで公開します。IPv6 の到達性が確認できてから AAAA を公開します。各 IP の PTR はアドレス提供元で同じプロキシ名に設定し、その名前が同じ IP に正引きできることを確認します。PTR と固定 IP は、通報を受けたときに当該ホストを照合する手掛かりになります。
+- `abuse@` や `mirrors@` などの通報窓口を実際に受信できるようにして、外部から試験送信します。監視担当者、代理担当者、緊急時のプロバイダー連絡先を決めます。ホスティング契約で公開フォワードプロキシを運用できることと、上流 DDoS 緩和の適用範囲、発動条件、緊急連絡方法を確認します。
+
+```bash
+sudo apt update
+sudo apt install ca-certificates curl dnsutils openssl
+proxy_host=proxy.example.com
+dig +short A "$proxy_host"
+dig +short AAAA "$proxy_host"
+dig +short -x 192.0.2.10
+dig +short -x 2001:db8::10
+ip -br address
+```
+
+## 2. 日本で運用する場合の確認事項
+
+- **電気通信事業の届出要否**。誰に何を提供するか、設備の設置状況、運用主体を整理し、届出、登録、適用除外のどれに該当するかを公開前に管轄の総合通信局や専門家へ確認します。[電気通信事業法](https://laws.e-gov.go.jp/law/359AC0000000086) · [e-Gov の届出・相談窓口案内](https://shinsei.e-gov.go.jp/recept/procedure/lists/procedureInformation?gtaTetCd=145181GA00001)
+- **利用規約・プライバシーポリシー・ログ保存期間の公開**。禁止行為、記録する項目と目的、保存する日数と保全時の扱い、開示手続、運営者と問い合わせ先を確認します。公開内容を本体、監査ログ、別ホストの保存設定に合わせます。
+- **捜査関係事項照会・令状への対応手順と窓口**。受付担当、発信元・書類・法的根拠・対象範囲・期限を確認する手順、判断と承認の責任者、原本の保全、提出経路と受領記録を決めます。照会と令状は書類ごとに確認し、開示可否と範囲を判断します。[刑事訴訟法](https://laws.e-gov.go.jp/law/323AC0000000131)
+- **通信の秘密**。通信内容や通信の存在・相手先などを扱う場面を洗い出し、収集を必要な項目に絞ります。閲覧・抽出・保全・提供に関与する担当者と権限を限定し、具体的な法の適用は専門家へ確認します。[電気通信事業法第4条](https://laws.e-gov.go.jp/law/359AC0000000086)
+
+## 3. GitHub Release からインストール
+
+以下は `v0.1.0` が [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で公開された後の手順です。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
+
+`gh attestation verify` を備えた最新版の GitHub CLI を導入し、一般ユーザーで GitHub に認証します。ディストリビューションの `gh` が古い場合は公式 Linux インストール手順を使います。SHA-256 でダウンロード内容を照合し、ビルド証明で配布元リポジトリ、ワークフロー、タグを照合します。両方の検証に成功してからインストールします。[GitHub CLI の Linux インストール](https://github.com/cli/cli/blob/trunk/docs/install_linux.md#debian) · [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)
+
+```bash
+gh auth status || gh auth login --hostname github.com --web
+
+(
+  set -euo pipefail
+  repo=KuronekoServer/http-proxy-public
+  ver=0.1.0
+  format=deb                   # tar.gz を使う場合は tar
+  case "$(dpkg --print-architecture)" in
+    amd64) arch=amd64 ;;
+    arm64) arch=arm64 ;;
+    *) echo 'amd64 / arm64 のみ対応' >&2; exit 1 ;;
+  esac
+  case "$format" in
+    deb) asset="kproxy_${ver}-1_${arch}.deb" ;;
+    tar) asset="kproxy_${ver}_linux_${arch}.tar.gz" ;;
+  esac
+  cd "$(mktemp -d)"
+  gh release download "v$ver" --repo "$repo" --pattern SHA256SUMS --pattern "$asset"
+  for file in SHA256SUMS "$asset"; do
+    gh attestation verify "$file" --repo "$repo" --source-ref "refs/tags/v$ver" \
+      --signer-workflow "$repo/.github/workflows/release.yml"
+  done
+  awk -v asset="$asset" '$2 == asset { print; n++ } END { if (n != 1) exit 1 }' SHA256SUMS \
+    | sha256sum --check --strict
+  if [[ $format == deb ]]; then
+    # 空の作業ディレクトリには検証済みの .deb が 1 個だけある
+    chmod 0755 .
+    chmod 0644 "$asset"
+    sudo apt install ./kproxy_*.deb
+    /usr/bin/kproxy version
+  else
+    tar -xzf "$asset"
+    printf '次の tar.gz 用の手順を実行するディレクトリ: %s\n' "$PWD"
+  fi
+)
+```
+
+.deb の初回導入後は `systemctl status kproxy` で無効・停止状態を確認します。APT は以降の GitHub Release を自動で取得しません。Ubuntu PPA は公開準備中です。公開後は告知された所有者・PPA 名を [README の手順](../README.md#aptでインストール-ubuntu-ppa) に使います。同じ upstream 版の PPA に自動移行しない理由は [配布ガイド](PACKAGING.md#github-releases) を参照してください。
+
+### tar.gz を選んだ場合
+
+上で表示された展開先に移動して実行します。tar.gz 用ユニットは `/usr/local/bin/kproxy` を起動し、`/var/lib/kproxy` を作業ディレクトリにします。この手順では drop-in で `LogsDirectory` を指定し、ユニットの `ProtectSystem=strict` 下でも .deb と同じ `/var/log/kproxy` に書き込めるようにします。
+
+```bash
+sudo apt install adduser tzdata
+getent passwd kproxy >/dev/null || \
+  sudo adduser --system --group --home /var/lib/kproxy --no-create-home kproxy
+sudo install -d -o root -g kproxy -m 0750 /etc/kproxy
+sudo install -d -o kproxy -g kproxy -m 0750 /var/lib/kproxy /var/log/kproxy
+sudo install -m 0755 kproxy /usr/local/bin/kproxy
+sudo test -e /etc/kproxy/config.yaml || \
+  sudo install -o root -g kproxy -m 0640 config.example.yaml /etc/kproxy/config.yaml
+sudo install -m 0644 deploy/kproxy.service /etc/systemd/system/kproxy.service
+sudo install -d -m 0755 /etc/systemd/system/kproxy.service.d
+sudo tee /etc/systemd/system/kproxy.service.d/logs.conf >/dev/null <<'EOF'
+[Service]
+LogsDirectory=kproxy
+LogsDirectoryMode=0750
+EOF
+sudo systemctl daemon-reload
+/usr/local/bin/kproxy version
+```
+
+## 4. 本番用の設定
+
+まずダッシュボード用パスワードを対話で入力し、出力された bcrypt ハッシュを控えます。パスワードをコマンドラインや履歴に置く必要はありません。設定ファイルと証明書の書き換え権限は root に、サービスには読み取り権限だけを与えます。
+
+```bash
+kproxy hash-password
+sudo chown root:kproxy /etc/kproxy /etc/kproxy/config.yaml
+sudo chmod 0750 /etc/kproxy
+sudo chmod 0640 /etc/kproxy/config.yaml
+sudoedit /etc/kproxy/config.yaml
+```
+
+次の内容でファイル全体を置き換え、運営情報、`password_hash`、試験端末の公開 IPv4・IPv6 を差し替えます。最初は試験端末だけを許可し、公開前チェックの最後で `acl.allow_client_cidrs: []` に切り替えます。
+
+```yaml
+server:
+  visible_hostname: proxy.example.com
+  operator_name: Example Operator
+  abuse_contact: abuse@example.com
+  policy_url: https://example.com/proxy-policy
+  suppress_version: true
+  via: true
+  forwarded_for: "delete"
+  timezone: Asia/Tokyo
+  self_addresses: []
+
+listen:
+  http: []
+  https: [":8443"]
+  http3: [":8443"]
+  socks5: []
+  socks5_tls: []
+
+tls:
+  cert_file: /etc/kproxy/cert.pem
+  key_file: /etc/kproxy/key.pem
+
+limits:
+  max_connections: 1000
+  per_ip_max_connections: 24
+  per_ip_conn_rate: 5
+  per_ip_conn_burst: 15
+  per_ip_request_rate: 20
+  per_ip_request_burst: 60
+  per_ip_bandwidth: 1MB
+  per_dest_max_connections: 32
+  per_dest_conn_rate: 10
+  per_dest_conn_burst: 30
+  per_dest_bandwidth: 4MB
+  ipv6_prefix_len: 64
+  header_timeout: 10s
+  idle_timeout: 60s
+  connect_timeout: 10s
+  tunnel_idle_timeout: 2m
+  max_tunnel_duration: 1h
+  max_header_bytes: 32768
+  max_concurrent_streams: 32
+  quic_retry: true
+
+acl:
+  allowed_ports: [80, 443]
+  connect_ports: [443]
+  deny_private_destinations: true
+  allow_client_cidrs: ["198.51.100.8/32", "2001:db8:100::8/128"]
+  deny_client_cidrs: []
+  deny_dest_cidrs: []
+  deny_domains: []
+  deny_domains_file: ""
+
+socks5:
+  allowed_ports: [80, 443]
+
+autoban:
+  enabled: true
+  violations: 100
+  window: 1m
+  ban_duration: 1h
+  state_file: /var/lib/kproxy/bans.json
+  exempt_cidrs: []
+
+log:
+  dir: /var/log/kproxy
+  retention_days: 180
+  hash_chain: true
+  strip_query: true
+  log_user_agent: false
+  buffer_size: 65536
+  level: info
+
+dashboard:
+  enabled: true
+  listen: "127.0.0.1:9090"
+  tls: false
+  username: admin
+  password_hash: '生成した bcrypt ハッシュを貼る'
+  allowed_cidrs: ["127.0.0.1/32"]
+```
+
+- **運営情報とヘッダー**。案内に運営名、通報先、方針 URL を表示します。`suppress_version` は案内・応答から製品バージョンを隠します。通常の HTTP 転送では `via: true` が要求と応答にプロキシ名を付加し、経路の特定やループの診断に役立ちます。`forwarded_for: "delete"` は利用者 IP と持ち込まれた X-Forwarded-For の転送を抑えます。宛先で利用元を把握する必要がある場合、`"on"` は受信した一覧に接続元 IP を追加します。`"off"` は末尾に `unknown` を追加し、`"transparent"` は受信値を維持します。後者2つも受信済みの値を渡すため、公開前に開示方針を確認します。いずれもプロキシ内のアクセスログは実際のソケットから利用元を取得します。CONNECT トンネル内部へのヘッダー追加は行いません。
+- **公開ポート**。`https` は TLS 上の HTTP/1.1・HTTP/2、`http3` は QUIC 上の HTTP/3 です。同じ番号でも TCP と UDP を別々に開けます。互換性のために平文 HTTP が必要なら `http: [":8080"]`、平文 SOCKS5 が必要なら `socks5: [":1080"]` を追加します。平文ではプロキシまでの接続先情報などが経路上から読めます。SOCKS5 を TLS で保護できる端末には `socks5_tls: [":1081"]` を使えます。SOCKS5 は認証なしの TCP CONNECT のみです。HTTP/3 の CONNECT-UDP も未対応です。HTTP/3 を使わない場合は `http3: []` にし、UDP も閉じます。既定の HTTP 待受を残さないため `http: []` は明示します。
+- **負荷上限**。この例の値は小規模公開の初期値です。全体の受付接続数と同時 HTTP 要求数にそれぞれ上限を置きます。利用者ごとの同時数、秒間接続・要求、バースト、上下合計帯域を制限し、共用 NAT の誤制限を監視します。宛先の同時数、レート、帯域も絞り、複数利用者から同じ宛先への集中を抑えます。HTTP の再利用要求も宛先レートに算入されます。利用者の IPv6 は `ipv6_prefix_len`、宛先の IPv6 は固定の /64 で集計します。`MB` は 1024 の累乗のバイト単位です。短いヘッダー・接続タイムアウトと、無通信・総継続時間・ストリーム数の上限により、低速接続や長時間の占有を抑えます。QUIC Retry は送信元アドレスを検証します。
+- **ACL**。通常の HTTP 転送、HTTP CONNECT、SOCKS5 はそれぞれの許可ポートを使います。CONNECT は 443 に限定し、SMTP などを許可リストに入れません。ポート制限はトンネル内のプロトコルまで識別しません。`deny_private_destinations` はローカル・プライベート・特殊用途宛先を防ぎます。社内で使う公開アドレスなどは `deny_dest_cidrs` に、悪用が確認された接続元は `deny_client_cidrs` に追加します。`deny_domains` はサブドメインにも適用され、追加ファイルを使う場合は `deny_domains_file: /etc/kproxy/deny-domains.txt` のように絶対パスを指定し、1行1ドメインで管理します。宛先 IP の直接指定にも対処が必要な場合は IP の拒否リストと併用します。
+- **自動 BAN**。この例では1分の集計窓で100回の対象違反がある利用元を1時間 BAN します。IPv6 は設定のプレフィックス単位です。広い NAT や IPv6 範囲を免除すると、利用者単位の制限も外れるため、`exempt_cidrs` は空のまま始めます。自動・手動 BAN は同じ状態ファイルに保存されます。
+- **ログ**。180日は設定例の初期値です。公開する保存期間と容量の見積もりに合わせます。`0` はアクセスログの自動削除を無効にします。URL クエリを削り、User-Agent を記録しない構成で始めます。日次アクセスログをハッシュ付きで残し、管理監査ログは別途保管します。
+- **管理画面**。HTTP Basic 認証とループバックの接続元 ACL を設定します。平文 HTTP はサーバー内のループバックだけで使い、管理端末との間は SSH で暗号化します。設定や拒否リストの変更は `sudo systemctl restart kproxy` で反映します。
+
+## 5. Let's Encrypt 証明書
+
+80/TCP を開けずに自動更新できる DNS-01 を使います。以下は DNS を Cloudflare で管理している場合の Certbot プラグインの例です。他社 DNS ではその DNS に対応するプラグインと最小権限の資格情報を使います。Cloudflare API トークンは対象ゾーンだけに DNS 編集権限を付与します。DNS トークンと Certbot の鍵は root の管理下に保ち、サービスには配備した鍵の読み取り権限だけを与えます。Ubuntu で APT がこのプラグインを見つけられない場合は、公式の Universe コンポーネントを有効にします。[Ubuntu のプラグインパッケージ](https://packages.ubuntu.com/noble/python3-certbot-dns-cloudflare) · [Certbot の更新手順](https://eff-certbot.readthedocs.io/en/latest/using.html#renewing-certificates) · [Cloudflare DNS プラグイン](https://certbot-dns-cloudflare.readthedocs.io/en/stable/)
+
+```bash
+sudo apt install certbot python3-certbot-dns-cloudflare
+sudo install -d -m 0700 /etc/letsencrypt/credentials
+sudo touch /etc/letsencrypt/credentials/kproxy.ini
+sudo chmod 0600 /etc/letsencrypt/credentials/kproxy.ini
+sudoedit /etc/letsencrypt/credentials/kproxy.ini
+```
+
+`kproxy.ini` に `dns_cloudflare_api_token =` に続けてトークンを1行で設定します。次に証明書を発行します。
+
+```bash
+proxy_host=proxy.example.com
+sudo certbot certonly --dns-cloudflare \
+  --dns-cloudflare-credentials /etc/letsencrypt/credentials/kproxy.ini \
+  --cert-name "$proxy_host" -d "$proxy_host" --email abuse@example.com --agree-tos --non-interactive
+```
+
+更新成功時にだけ動く deploy hook を設置します。下の `proxy.example.com` は同じ証明書名に差し替えます。一時ファイルを同じファイルシステム上に作り、鍵、証明書の順に置き換えます。証明書が最後に更新されるので、稼働中のプロセスは新しい鍵の準備後に証明書の変更を検出します。
+
+```bash
+sudo install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+sudo tee /etc/letsencrypt/renewal-hooks/deploy/50-kproxy >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+[ "${RENEWED_LINEAGE:-}" = /etc/letsencrypt/live/proxy.example.com ] || exit 0
+tmp=$(mktemp -d /etc/kproxy/.tls.XXXXXXXX)
+trap 'rm -f -- "$tmp/key.pem" "$tmp/cert.pem"; rmdir -- "$tmp"' EXIT
+install -o root -g kproxy -m 0640 "$RENEWED_LINEAGE/privkey.pem" "$tmp/key.pem"
+install -o root -g kproxy -m 0644 "$RENEWED_LINEAGE/fullchain.pem" "$tmp/cert.pem"
+mv -f -- "$tmp/key.pem" /etc/kproxy/key.pem
+mv -f -- "$tmp/cert.pem" /etc/kproxy/cert.pem
+EOF
+sudo chmod 0750 /etc/letsencrypt/renewal-hooks/deploy/50-kproxy
+sudo env RENEWED_LINEAGE="/etc/letsencrypt/live/$proxy_host" \
+  /etc/letsencrypt/renewal-hooks/deploy/50-kproxy
+sudo -u kproxy test -r /etc/kproxy/key.pem && sudo -u kproxy test -r /etc/kproxy/cert.pem
+sudo systemctl enable --now certbot.timer
+sudo certbot renew --dry-run
+systemctl list-timers certbot.timer
+```
+
+kproxy は初回起動時に証明書と鍵を読み、新しい TLS ハンドシェイクの際に前回の確認から1分を超えていれば `cert_file` の更新時刻を確認します。更新時刻が変わると証明書と鍵を再読込し、読込失敗時は古い組を維持します。鍵だけの差し替えでは検出されません。更新後は外部から新規接続し、ジャーナルの `certificate reloaded` と公開証明書の期限を確認します。`renew --dry-run` は DNS-01 の更新試験です。上の hook の手動実行で配備を別途試験します。
+
+## 6. ファイアウォール
+
+下記は専用の新規ホスト向けの nftables 全体設定です。`flush ruleset` を含むので、UFW、Docker、既存の nftables ルールがあるホストでは必要な既存ルールと統合してください。SSH が 22/TCP 以外なら先に変更し、プロバイダーのコンソールと既存 SSH セッションを確保して作業します。プロバイダー側のファイアウォールも 8443/TCP、8443/UDP、SSH に合わせ、SSH は可能なら管理元 IP に絞ります。ICMP/ICMPv6 は PMTU 探索・IPv6 近隣探索などに必要です。DHCP の受信ルールは該当するアドレス設定を使うホストに残します。
+
+```bash
+sudo apt install nftables
+sudo nft list ruleset
+cat /etc/resolv.conf
+sudo cp -a /etc/nftables.conf /etc/nftables.conf.before-kproxy
+sudoedit /etc/nftables.conf
+```
+
+次の設定の DNS 例外はローカルのキャッシュリゾルバー用です。Ubuntu の systemd-resolved のスタブは通常 `127.0.0.53` です。Debian などで `/etc/resolv.conf` が別のリゾルバーを指す場合はローカルリゾルバーを用意するか、指定したリゾルバーの実 IP への TCP・UDP 53 だけを `kproxy_output` の DNS 例外として追加します。これにより名前解決は維持しつつ、その他の UDP や内部サービスへの新規接続を制限できます。DNS にプライベート IP を使うなら例外を拒否ルールの前に置きます。
+
+```nft
+#!/usr/sbin/nft -f
+flush ruleset
+
+table inet kproxy_filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        ip protocol udp udp sport 67 udp dport 68 accept
+        ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+        tcp dport 22 accept
+
+        ct state new tcp dport 8443 tcp flags & (fin | syn | rst | ack) == syn limit rate over 200/second burst 400 packets counter drop
+        ct state new udp dport 8443 limit rate over 500/second burst 1000 packets counter drop
+        tcp dport 8443 accept
+        udp dport 8443 accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+        meta skuid "kproxy" jump kproxy_output
+    }
+
+    chain kproxy_output {
+        ct direction reply ct state established accept
+        ip daddr { 127.0.0.1, 127.0.0.53 } udp dport 53 accept
+        ip daddr { 127.0.0.1, 127.0.0.53 } tcp dport 53 accept
+        ip6 daddr ::1 udp dport 53 accept
+        ip6 daddr ::1 tcp dport 53 accept
+        tcp dport { 25, 465, 587 } counter drop
+        fib daddr type local counter drop
+        ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } counter drop
+        ip6 daddr != 2000::/3 counter drop
+        ip6 daddr { 2001::/23, 2001:db8::/32, 2002::/16 } counter drop
+        tcp dport { 80, 443 } accept
+        counter drop
+    }
+}
+```
+
+出力制限は `kproxy` UID のソケットにだけ適用します。先頭の応答方向ルールは、着信した TCP・QUIC 接続への返信を許可します。その後、プロキシ自身の外向き通信は DNS の例外と公開宛先の TCP 80/443 に限定します。プロバイダー内部で使う公開アドレスがあれば該当 CIDR も拒否します。SMTP の明示的な拒否とカウンターは、意図しない試行の把握にも使います。ACL と許可ポートの両方を見直してから拡張してください。
+
+入力側のレートはホスト全体の初期値です。TCP は新規 SYN、UDP は conntrack 上の新規パケットを数えるため、QUIC の実際の接続数とは一致しません。IPv4・IPv6 の両方に適用されます。平文 HTTP や SOCKS5 を追加する場合は、TCP のレート制限行と許可行の `tcp dport 8443` を同じポート集合（例 `tcp dport { 8443, 1081 }`）に変更します。管理画面の 9090 は開けません。ホスト側で破棄しても上流回線の飽和は防げないため、大量トラフィックは提供元の緩和策も使います。
+
+```bash
+sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
+sudo nft list table inet kproxy_filter
+# ここで別端末から SSH で再接続できることを確認
+sudo systemctl enable --now nftables.service
+sudo install -d -m 0755 /etc/systemd/system/kproxy.service.d
+sudo tee /etc/systemd/system/kproxy.service.d/firewall.conf >/dev/null <<'EOF'
+[Unit]
+Requires=nftables.service
+After=nftables.service
+EOF
+sudo systemctl daemon-reload
+```
+
+drop-in により、再起動時も nftables のロードが成功してから kproxy が起動します。検証後、障害時の復帰にはプロバイダーのコンソールから保存した設定を確認して読み戻します。既定の nftables サービスは起動時に `/etc/nftables.conf` を読みます。[nftables マニュアル](https://www.netfilter.org/projects/nftables/manpage.html)
+
+## 7. 時刻同期と OS の調整
+
+証跡として使うサーバーでは常時の NTP 同期を必須とします。既存の NTP デーモンがある場合は chrony と二重に動かさず、どちらか一方を使います。chrony の例では同期先が選ばれていること（`sources` の `^*` など）、`tracking` の `Leap status` が `Normal` であること、時刻差が運用上の許容範囲内であることを確認します。同期状態と差を監視に加え、異常期間を記録します。初回同期が完了してからサービスを開始します。サーバー OS の時刻表示と `server.timezone` は独立しており、この例のログは JST で区切ります。[chronyc マニュアル](https://chrony-project.org/doc/4.6/chronyc.html)
+
+```bash
+sudo apt install chrony
+sudo systemctl enable --now chrony.service
+chronyc sources -v
+chronyc tracking
+```
+
+同時接続数を引き上げる前に、現在値と負荷時のカウンターを確認します。両方の同梱ユニットに `LimitNOFILE=1048576` があります。プロキシは受付と外向きの両ソケットを使うため、稼働後に実 FD 数も観測します。
+
+```bash
+sysctl net.core.somaxconn net.ipv4.tcp_tw_reuse net.ipv4.ip_local_port_range
+sysctl net.ipv4.ip_local_reserved_ports net.core.rmem_max net.core.wmem_max
+ss -s
+nstat -az TcpExtListenOverflows TcpExtListenDrops UdpRcvbufErrors UdpSndbufErrors
+# conntrack を使う場合（この nftables 例を含む）
+sysctl net.netfilter.nf_conntrack_count net.netfilter.nf_conntrack_max
+```
+
+- `somaxconn` は受付待ち行列の上限です。高負荷時に待ち行列のあふれが増え、CPU に余裕があるなら、現在値より大きい値を試します（例 `net.core.somaxconn = 4096`）。
+- `ip_local_port_range` は外向きソケットの一時ポート範囲です。ポート枯渇が観測される場合は、既存の予約とサービス用ポートを確認して広げます（例 `net.ipv4.ip_local_port_range = 10000 65535`）。`tcp_tw_reuse` は TIME-WAIT の再利用条件を変えるため、通常はカーネルの既定値を維持します。Linux の `2` はループバックのみです。高負荷への対応として無条件に `1` へ変更せず、まず接続レートとポート使用を見直します。[Linux IP sysctl](https://docs.kernel.org/networking/ip-sysctl.html)
+- `nf_conntrack_count` が `nf_conntrack_max` に迫る、またはジャーナルにテーブル満杯が出る場合、接続負荷を抑えた上でカーネルメモリーの余裕を見て上限を調整します（例 `net.netfilter.nf_conntrack_max = 262144`）。conntrack を使っていないホストではこの項目を設定しません。[Linux conntrack sysctl](https://docs.kernel.org/networking/nf_conntrack-sysctl.html)
+- QUIC の UDP バッファあふれを観測したら `net.core.rmem_max = 7340032` と `net.core.wmem_max = 7340032` が目安です。既に大きい値を下げる必要はありません。quic-go が確保できるバッファの上限を上げます。[quic-go の UDP バッファ解説](https://quic-go.net/docs/quic/optimizations/#udp-buffer-sizes)
+
+必要と判断した行だけ `sudoedit /etc/sysctl.d/90-kproxy.conf` で追加し、`sudo sysctl -p /etc/sysctl.d/90-kproxy.conf` で適用します。同じ負荷で待ち行列、ポート、メモリー、UDP ドロップを再測定してから上限を引き上げます。
+
+## 8. 起動と外部からの確認
+
+検証端末を許可した状態で起動します。`logs verify` は設定も読み込みますが、待受・TLS・禁止ドメインファイルなどは起動で確認します。ログ件数が0の検証成功は、まだ照合できる通信記録がない状態です。
+
+```bash
+sudo systemctl enable --now kproxy
+systemctl status kproxy --no-pager
+systemctl show kproxy -p ActiveState -p LimitNOFILE
+sudo journalctl -u kproxy -b -n 100 --no-pager
+sudo ss -lntup
+```
+
+サーバー外の試験端末で、設定したリスナーごとに実行します。`--noproxy ""` で環境の NO_PROXY による迂回を防ぎ、公開証明書の検証を有効にしたまま試します。`--proxy-http2` は HTTP/2 対応ビルド、`--proxy-http3` は 8.21.0 以降の HTTP/3 プロキシ機能を有効にしたビルドが必要です。`curl -V` と `curl --help all` で確認します。通常の `--http3` は宛先向けの指定です。HTTP/3 プロキシを提供する場合は対応ビルドを別の試験端末に用意します。[curl マニュアル](https://curl.se/docs/manpage.html#--proxy-http3)
+
+```bash
+proxy_host=proxy.example.com
+curl --noproxy "" -4 -fsSv --max-time 20 \
+  --proxy "https://$proxy_host:8443" https://example.com/
+curl --noproxy "" -6 -fsSv --max-time 20 --proxy-http2 \
+  --proxy "https://$proxy_host:8443" https://example.com/
+curl --noproxy "" -fsSv --max-time 20 --proxy-http3 \
+  --proxy "https://$proxy_host:8443" https://example.com/
+# 平文 HTTP / SOCKS5 を有効にした場合だけ
+curl --noproxy "" -fsSv --max-time 20 --proxy "http://$proxy_host:8080" http://example.com/
+curl --noproxy "" -fsSv --max-time 20 --proxy "http://$proxy_host:8080" https://example.com/
+curl --noproxy "" -fsSv --max-time 20 --proxy "socks5h://$proxy_host:1080" https://example.com/
+```
+
+公開するアドレスファミリーごとに各リスナーを試します。SOCKS5 over TLS を有効にした場合は、外部の Ubuntu / Debian 検証端末で次を Bash に入力し、その後別端末で curl を実行します。ローカルの stunnel が TLS 接続を確立し、証明書チェーンと名前を照合します。[stunnel の認証設定](https://www.stunnel.org/auth.html)
+
+```bash
+sudo apt install stunnel4
+proxy_host=proxy.example.com
+stunnel4 /dev/stdin <<EOF
+foreground = yes
+[kproxy-socks-tls]
+client = yes
+accept = 127.0.0.1:11081
+connect = $proxy_host:1081
+sni = $proxy_host
+verifyChain = yes
+CAfile = /etc/ssl/certs/ca-certificates.crt
+checkHost = $proxy_host
+EOF
+```
+
+```bash
+curl --noproxy "" -fsSv --max-time 20 --proxy socks5h://127.0.0.1:11081 https://example.com/
+```
+
+公開前に、許可端末から拒否も試します。次の例は宛先 ACL により CONNECT が拒否されるべき通信です。curl が失敗し、アクセスログにポート拒否・宛先 IP 拒否がそれぞれ出ることを確認します。別途、未許可の端末では試験運用中の接続が拒否され、公開側から管理ポートに到達できないことも確認します。
+
+```bash
+curl --noproxy "" -v --max-time 10 --proxy "https://$proxy_host:8443" https://example.com:25/
+curl --noproxy "" -v --max-time 10 --proxy "https://$proxy_host:8443" https://10.0.0.1/
+```
+
+サーバー上で、通信終了後に当日のファイルの `listener`、`proto`、`result`、外向き IP・ポートを確認します。接続試験では HTTP/2 や HTTP/3 の指定が期待どおりの受付プロトコルになったこともここで確認できます。
+
+```bash
+sudo journalctl -u kproxy -b -n 100 --no-pager
+sudo tail -n 20 "/var/log/kproxy/access-$(TZ=Asia/Tokyo date +%Y%m%d).jsonl"
+sudo -u kproxy kproxy logs verify -config /etc/kproxy/config.yaml
+sudo nft list table inet kproxy_filter
+```
+
+UID による出力制限は、サーバー上で同じ管理用ポートに対してアカウントを変えて確認できます。一般の管理ユーザーでは認証前の `401` が返り、`kproxy` UID では接続が失敗して `fib daddr type local` のカウンターが増えます。
+
+```bash
+curl -q --noproxy '*' -sS --max-time 3 -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/
+sudo -u kproxy curl -q --noproxy '*' -sS --max-time 3 http://127.0.0.1:9090/
+sudo nft list chain inet kproxy_filter kproxy_output
+```
+
+ダッシュボードは管理端末から SSH で接続し、ブラウザーで `http://127.0.0.1:19090/` を開きます。SSH のホスト鍵を確認し、設定したユーザー名と元のパスワードを使います。
+
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19090:127.0.0.1:9090 operator@proxy.example.com
+```
+
+## 9. 公開前チェック
+
+以下がすべて揃ってから、公開先と対応プロトコルを告知します。
+
+- [ ] A・AAAA と PTR が一致し、公開する IPv4・IPv6 の到達性、実際の外向き IP、NAT がある場合の照合手順を確認した。
+- [ ] 契約上の公開可否、上流 DDoS 対応、届出等の確認、利用規約・プライバシーポリシー・保存期間の公開、通報・照会窓口の受信を確認した。
+- [ ] 配布物のチェックサムとビルド証明を確認し、`kproxy version` で配布版を確認した。
+- [ ] SSH、選んだ TCP・UDP ポートと必要な基盤通信のみ許可し、9090 を外部に公開していない。出力の UID 制限、宛先 ACL、SMTP・内部アドレスの拒否を確認した。
+- [ ] 外部から全公開リスナーの正常系と拒否系を試し、ログと管理画面で試験通信を照合した。接続上限と自動 BAN の値を確認した。
+- [ ] 証明書の名前・期限・権限、更新タイマー、DNS-01 の試験、配備 hook を確認した。
+- [ ] NTP が同期し、空き容量・同期・証明書期限・ログコピー失敗に通知が設定された。確定ファイルの別ホストへのコピーとそこからの検証・取り出しを試した。
+- [ ] 上記を満たした後に `acl.allow_client_cidrs: []` に変更し、`sudo systemctl restart kproxy` を実行した。それまで未許可だった外部端末から成功し、宛先 ACL とファイアウォールの拒否が維持されていることを確認した。
+
+## 10. 日常運用と照会
+
+### 監視
+
+管理画面で同時接続・セッションと BAN を、外部監視で IPv4・IPv6 と有効なリスナーへの実際の中継を確認します。ホスト上ではログ書込エラー、再起動、CPU、FD、回線、ディスク容量と inode、NTP、証明書の期限を監視します。ディスクは容量・増加率に応じて、例として80%で警告、90%で当番へ通知します。
+
+```bash
+sudo journalctl -u kproxy --since '1 hour ago' --no-pager
+df -h /var/log/kproxy
+df -i /var/log/kproxy
+sudo du -sh /var/log/kproxy
+pid=$(systemctl show -p MainPID --value kproxy)
+if [[ $pid -gt 0 ]]; then sudo ls -1 "/proc/$pid/fd" | wc -l; fi
+chronyc tracking
+```
+
+### 日次コピーと保管
+
+ログを確定した時点の JSONL と `.sha256` を毎日、別ホストへ転送します。日付が変わってから最初の記録を処理する際のローテーション、または正常停止でマニフェストが作られます。当日ファイルは同日再起動で追記されることがあるため、日次コピーでは当日分と最新ファイルを除きます。日次の外形試験で新しい日の記録を作り、前日の通信があったのに保管先にペアが届かない場合は通知します。
+
+下の例では、保存先の管理者が `log-receiver` の SSH アカウントと書き込み可能な受け入れ用ディレクトリ `/srv/kproxy-incoming/proxy-01/` を作ります。保存先では受け入れアカウントから確定済みの保管先への上書き・削除を禁止し、別アカウントにより検証済みのペアを追記専用または保持ロック付きの保管先へ格納します。
+
+```bash
+sudo apt install rsync cron
+sudo install -d -m 0700 /root/.ssh
+sudo test -e /root/.ssh/kproxy-log-copy || \
+  sudo ssh-keygen -t ed25519 -N '' -f /root/.ssh/kproxy-log-copy
+sudo cat /root/.ssh/kproxy-log-copy.pub
+```
+
+表示された公開鍵を保存先の `log-receiver` に登録し、接続できる送信元と受け入れ用の権限に絞ります。別経路で照合した保存先の SSH ホスト鍵をプロキシ側の `/root/.ssh/known_hosts` に登録してから、以下を設定します。保存先ホスト名とディレクトリは実際の値に差し替えます。
+
+```bash
+sudo tee /usr/local/sbin/kproxy-copy-closed-logs >/dev/null <<'EOF'
+#!/bin/bash
+set -euo pipefail
+umask 077
+export LC_ALL=C
+shopt -s nullglob
+cd /var/log/kproxy
+logs=(access-????????.jsonl)
+(( ${#logs[@]} > 1 )) || exit 0
+today="access-$(TZ=Asia/Tokyo date +%Y%m%d).jsonl"
+latest=${logs[-1]}
+files=()
+for file in "${logs[@]}"; do
+  [[ $file < $today && $file < $latest ]] || continue
+  [[ -f $file.sha256 ]] || { echo "manifest missing: $file" >&2; exit 1; }
+  files+=("$file" "$file.sha256")
+done
+(( ${#files[@]} > 0 )) || exit 0
+rsync -rt -e 'ssh -i /root/.ssh/kproxy-log-copy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes' -- "${files[@]}" \
+  log-receiver@backup.example.com:/srv/kproxy-incoming/proxy-01/
+EOF
+sudo chmod 0750 /usr/local/sbin/kproxy-copy-closed-logs
+sudo /usr/local/sbin/kproxy-copy-closed-logs
+sudo tee /etc/cron.d/kproxy-log-copy >/dev/null <<'EOF'
+15 3 * * * root /usr/local/sbin/kproxy-copy-closed-logs
+EOF
+sudo systemctl enable --now cron.service
+```
+
+ジョブは OS のローカル時刻の03:15に実行します。受け入れ側でペアが揃ったら、原本を対象に `kproxy logs verify` を実行し、検証時刻と通番の範囲を記録します。複数日分の連続性を確認するときは連続した確定日ファイルをまとめて検証します。コピー先への到着と検証結果を監視します。時系列のハッシュだけでは、同じ権限でファイルとマニフェスト一式が置き換わった場合の比較点が失われます。別権限・別ホストにその日の確定データとマニフェストを保持することで、元ホストの侵害や削除の後にも比較できます。[ログ運用ガイド](LOGGING.md#保全と完全性の確認)
+
+アクセスログの期限切れは kproxy が処理します。別ホストのライフサイクルも公開した期間と保全指示に合わせます。`admin-audit.jsonl` は日次アクセスログの自動削除・ハッシュ検証の対象外なので、アクセスを制限し、別に保存期間とローテーションを設けます。確定原本とマニフェストは編集しません。
+
+### 通報対応、BAN と照会
+
+通報から時刻・タイムゾーン、プロキシ発信元 IP・ポート、通報先の宛先 IP・ポートを受け取ります。指定区間に重なる記録を検索し、ポートの再利用や時刻のずれも考慮して突合します。以下は架空の値です。稼働中のトンネルについては管理画面のセッションも確認します。
+
+```bash
+sudo -u kproxy kproxy logs search -config /etc/kproxy/config.yaml \
+  --from "2026-12-22T09:14:29+09:00" --to "2026-12-22T09:14:32+09:00" \
+  --out-ip 192.0.2.10 --out-port 50000 --dest-ip 203.0.113.20 --dest-port 443
+```
+
+一致した接続の利用元を確認し、必要な範囲と期限を決めて管理画面の「BAN」で追加します。稼働中のトンネルも止める場合は「セッション」で該当接続を切断します。解除は管理画面で行います。恒久的な拒否を設定で管理する場合は `acl.deny_client_cidrs` または宛先側の拒否リストを更新して再起動します。通報元への返答は受付、対処、再発連絡の方法に絞り、ログ開示は所定の手続で扱います。
+
+捜査関係事項照会・令状を受けた場合は、受付日時、書類と照会条件、開示範囲の承認、保全した原本、取り扱い担当、提出方法を記録します。以下は、承認済みの担当者が確定ペアを閲覧できる読み取り専用の保管先からコピーし、通報の時刻・接続 ID に絞って出力する例です。照会範囲に合う日付とフィルターに置き換えます。追記中の日付も必要なら、正常停止後に確定させるか、整合性のあるスナップショットを保全します。
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  archive=/mnt/kproxy-evidence/proxy-01
+  day=20261222
+  case_dir=$(mktemp -d /var/tmp/kproxy-case.XXXXXXXX)
+  mkdir "$case_dir/records"
+  cp -- "$archive/access-$day.jsonl" "$archive/access-$day.jsonl.sha256" "$case_dir/records/"
+  # ログの場所と照会時刻の基準だけを指定した、保全用の設定
+  cat >"$case_dir/config.yaml" <<EOF
+server:
+  timezone: Asia/Tokyo
+log:
+  dir: "$case_dir/records"
+EOF
+  cd "$case_dir"
+  if kproxy logs verify -config config.yaml >verify.txt 2>&1; then
+    printf 'exit_code=0\n' >>verify.txt
+  else
+    code=$?
+    printf 'exit_code=%s\n' "$code" >>verify.txt
+    cat verify.txt >&2
+    exit "$code"
+  fi
+  from=2026-12-22T09:14:29+09:00
+  to=2026-12-22T09:14:32+09:00
+  conn_id=abc123-1
+  for format in csv text jsonl; do
+    kproxy logs export -config config.yaml --from "$from" --to "$to" \
+      --conn-id "$conn_id" --format "$format" --out "extract.$format"
+  done
+  printf '保全資料: %s\n' "$case_dir"
+)
+```
+
+検証件数と抽出結果を照会条件と照合し、必要な CSV またはテキスト、該当する元の JSONL 行、原本に対する検証結果を承認済みの方法で提出します。抽出 JSONL の飛び番は原本と照合します。CSV 出力や端末の表示を原本の代用にすると日次ファイルの検証ができなくなります。[ログ運用ガイド](LOGGING.md)
+
+### バックアップと更新
+
+`/etc/kproxy` と `/var/lib/kproxy` を更新前と定期的にバックアップします。設定のハッシュや TLS 秘密鍵、BAN 情報を含むため、下の例では root のみが読める場所に出力し、別ホストへ暗号化して移します。手動導入のユニット・drop-in、ファイアウォール、Certbot の設定・資格情報も、それぞれの復元に必要な範囲で保護します。アクセスログは日次コピーで別に保管します。
+
+```bash
+sudo install -d -m 0700 /root/kproxy-backups
+sudo tar -C / -czf "/root/kproxy-backups/kproxy-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" \
+  etc/kproxy var/lib/kproxy
+```
+
+GitHub の新しい .deb は「3. GitHub Release からインストール」と同じ手順で対象バージョンを検証し、`sudo apt install ./kproxy_*.deb` で更新します。dpkg の conffile である `/etc/kproxy/config.yaml` はローカル変更を保持できます。差分の選択を求められたら現行設定を保持し、新しい項目を確認して取り込みます。パッケージ更新では稼働中のサービスだけが再起動されます。停止中のサービスは停止したままです。更新後に版、稼働状態、外部からの通信、ログ記録を確認します。
+
+tar.gz 版は検証したバイナリを `/usr/local/bin/kproxy` に更新し、ユニットにも変更を適用した場合は `sudo systemctl daemon-reload` を実行します。稼働中のプロセスだけ新バイナリに切り替えるには `sudo systemctl try-restart kproxy` を使います。.deb を削除する際、`apt remove` は設定・ログ・BAN を保持し、`apt purge` はそれらを削除します。保全と復元の確認を先に行います。
+
+## 11. インシデント対応
+
+| 事象 | 初動と復旧 |
+| --- | --- |
+| 攻撃に使われた・ブロックリストに載った | 時刻と宛先、発信元 IP・ポートを取得し、確定原本とマニフェストを保全します。利用元を期限付きで BAN、既存トンネルを切断し、必要な宛先 ACL を追加します。継続する場合は `sudo systemctl stop kproxy` または提供元のファイアウォールで公開を止めます。再発防止を確認後、提供元・リスト運営者へ対処内容を伝え、解除手順に従います。 |
+| 急なトラフィック増加 | `sudo nft list table inet kproxy_filter`、`ss -s`、ダッシュボード、ジャーナル、回線グラフで飽和箇所を確認します。宛先・利用者ごとに偏る場合は制限と BAN を調整し、ホストの手前で回線が飽和していれば提供元へ DDoS 緩和を依頼します。必要に応じ公開を一時停止します。 |
+| ディスク満杯 | `df -h` と `df -i`、`sudo journalctl -u kproxy` で確認します。アクセスログの致命的な I/O エラーで kproxy は受付を終了し、ユニットは失敗時に再起動を試みます。収容を止めて状況を保全し、容量を追加するか、別保管済みで期限切れのデータを保全指示に沿って整理します。現在のログは切り詰めず、復旧後は検証し、記録が欠けた可能性のある時間帯を残します。 |
+| 証明書の期限切れ・更新失敗 | `sudo certbot certificates`、`sudo journalctl -u certbot.service -u kproxy --since today` で DNS トークン、タイマー、配備時のエラーを確認します。原因を直して `sudo certbot renew --cert-name proxy.example.com` を実行し、必要に応じて deploy hook を手動実行します。外部から `openssl s_client -connect proxy.example.com:8443 -servername proxy.example.com -verify_hostname proxy.example.com -verify_return_error </dev/null` と curl で新しい証明書・中継を確認します。 |

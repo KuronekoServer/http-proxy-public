@@ -10,7 +10,7 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で v0.1.0 が公開されたら、Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb を選べます。公開運用の準備は [デプロイ手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で v0.1.0 が公開されたら、Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb を選べます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
@@ -35,7 +35,8 @@ for file in SHA256SUMS "$asset"; do
   gh attestation verify "$file" -R "$repo" --source-ref "refs/tags/v$ver" \
     --signer-workflow "$repo/.github/workflows/release.yml"
 done
-sha256sum --check --strict --ignore-missing SHA256SUMS
+awk -v asset="$asset" '$2 == asset { print; n++ } END { if (n != 1) exit 1 }' SHA256SUMS \
+  | sha256sum --check --strict
 ```
 
 ダウンロードしたファイルに `OK` が表示されたことを確認し、同じシェルで選んだ形式の手順だけを実行します。
@@ -59,7 +60,7 @@ sudo apt install "./$asset"
 sudoedit /etc/kproxy/config.yaml
 ```
 
-初回インストール時はサービスが無効で停止しています。設定と起動方法は次の PPA 版と共通です。両パッケージの版番号の違いは [配布手順](docs/PACKAGING.md) を参照してください。
+初回インストール時はサービスが無効で停止しています。設定と起動方法は次の PPA 版と共通です。GitHub の .deb は新しい Release を検証して手動で更新します。両パッケージの版番号の違いは [配布手順](docs/PACKAGING.md) を参照してください。
 
 ## aptでインストール (Ubuntu PPA)
 
@@ -131,7 +132,7 @@ SOCKS5 は CONNECT のみを受け付けます。HTTP/3 の CONNECT-UDP、拡張
 | `log` | ログの保存先、保管期間、ハッシュ、URL と User-Agent の記録範囲 |
 | `dashboard` | 管理リスナー、管理者の資格情報、接続元許可リスト |
 
-証明書と秘密鍵を更新すると、次回以降の TLS ハンドシェイク時に再読込します。その他の設定は再起動で反映します。
+TLS ハンドシェイクの際に、前回の確認から1分を超えていれば証明書ファイルの更新時刻を確認します。更新を検出すると、証明書と秘密鍵を再読込します。その他の設定は再起動で反映します。
 
 ### Squid の設定との対応
 
@@ -184,7 +185,7 @@ dashboard:
 
 .deb 版には専用のユニットが含まれます。以下は tar.gz または手動ビルドのバイナリ向けの手順です。
 
-専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。書き込み先は `/var/lib/kproxy` です。設定例の相対パス `logs` と `bans.json` はこのディレクトリを基準にします。
+専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。設定例の相対パス `logs` と `bans.json` は作業ディレクトリの `/var/lib/kproxy` が基準です。.deb 版と同じ `/var/log/kproxy` を使う場合は [公開運用手順の tar.gz 用 drop-in](docs/DEPLOY.md#targz-を選んだ場合) を設定します。
 
 ```sh
 sudo install -m 0644 deploy/kproxy.service /etc/systemd/system/kproxy.service

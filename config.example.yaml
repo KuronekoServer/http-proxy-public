@@ -29,10 +29,10 @@ limits:
   per_ip_request_rate: 50 # 利用者単位の毎秒の要求数
   per_ip_request_burst: 150 # 利用者単位で短時間に許容する要求数
   per_ip_bandwidth: 2MB # 利用者単位の上り・下り合計バイト毎秒。0 は無制限
-  per_dest_max_connections: 128 # 宛先 IP 単位の同時外向き接続上限
-  per_dest_conn_rate: 50 # 宛先 IP 単位の毎秒の外向き接続・再利用要求上限
-  per_dest_conn_burst: 100 # 宛先 IP 単位で短時間に許容する外向き通信数
-  per_dest_bandwidth: 8MB # 宛先 IP 単位の集計バイト毎秒。0 は無制限
+  per_dest_max_connections: 128 # 宛先単位の同時外向き接続上限。IPv4 は IP、IPv6 は /64 単位
+  per_dest_conn_rate: 50 # 宛先単位の毎秒の外向き接続・再利用要求上限
+  per_dest_conn_burst: 100 # 宛先単位で短時間に許容する外向き通信数
+  per_dest_bandwidth: 8MB # 宛先単位の集計バイト毎秒。0 は無制限
   ipv6_prefix_len: 64 # 利用者側の IPv6 を同一とみなすプレフィックス長
   header_timeout: 10s # HTTP ヘッダーや初期ハンドシェイクのタイムアウト
   idle_timeout: 60s # HTTP 接続、要求などのアイドルタイムアウト
