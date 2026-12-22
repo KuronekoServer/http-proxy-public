@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -171,11 +172,13 @@ func main() {
 	go func() { wg.Wait(); close(results) }()
 	var timings [3][]time.Duration
 	var failures [3]int
+	var messages [3]map[string]int
 	for r := range results {
 		if r.err != nil {
-			if failures[r.kind] == 0 {
-				fmt.Fprintln(os.Stderr, protocols[r.kind], r.err)
+			if messages[r.kind] == nil {
+				messages[r.kind] = make(map[string]int)
 			}
+			messages[r.kind][r.err.Error()]++
 			failures[r.kind]++
 		} else {
 			timings[r.kind] = append(timings[r.kind], r.latency)
@@ -184,6 +187,9 @@ func main() {
 	fmt.Printf("### kproxy load (%d clients, %.2f s)\n\n| Protocol | Requests | Errors | p99 (ms) |\n|---|---:|---:|---:|\n", *workers, time.Since(start).Seconds())
 	failed := false
 	for i, name := range protocols {
+		for _, msg := range slices.Sorted(maps.Keys(messages[i])) {
+			fmt.Fprintf(os.Stderr, "%s %dx %s\n", name, messages[i][msg], msg)
+		}
 		v := timings[i]
 		slices.Sort(v)
 		n := len(v) + failures[i]

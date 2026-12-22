@@ -60,6 +60,40 @@ func TestHTTPSAbsoluteAndHeaderPolicy(t *testing.T) {
 	}
 }
 
+type reconnectOnClose struct {
+	net.Conn
+	reconnect func()
+}
+
+func (c reconnectOnClose) Close() error {
+	err := c.Conn.Close()
+	// The peer can see EOF and reconnect before Close returns.
+	c.reconnect()
+	return err
+}
+
+func TestTrackedConnImmediateReconnect(t *testing.T) {
+	cfg := testConfig(t, 80)
+	cfg.Limits.PerIPMaxConnections = 1
+	g, err := guard.New(cfg, nil)
+	check(t, err)
+	ip := netip.MustParseAddr("127.0.0.1")
+	release, reason := g.AdmitConn(ip)
+	if reason != guard.OK {
+		t.Fatal(reason)
+	}
+	server, peer := net.Pipe()
+	defer peer.Close()
+	c := trackedConn{release: release, Conn: reconnectOnClose{server, func() {
+		next, reason := g.AdmitConn(ip)
+		if reason != guard.OK {
+			t.Fatalf("reconnect after close: %s", reason)
+		}
+		next()
+	}}}
+	check(t, c.Close())
+}
+
 func TestAcceptRejectionLog(t *testing.T) {
 	cfg := testConfig(t, 80)
 	s, stop := start(t, cfg)

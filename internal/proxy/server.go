@@ -181,7 +181,13 @@ type trackedConn struct {
 	release func()
 }
 
-func (c *trackedConn) Close() error      { err := c.Conn.Close(); c.release(); return err }
+func (c *trackedConn) Close() error {
+	// The peer can observe EOF and reconnect before the socket close returns.
+	// Retire the slot first, but keep it across a tunnel half-close.
+	c.release()
+	return c.Conn.Close()
+}
+
 func (c *trackedConn) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }
 
 type guardedListener struct {
