@@ -212,7 +212,7 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
 
 変更を提出する前に `go vet ./...`、`go test ./...`、`go mod verify` を実行してください。脆弱性の報告は [SECURITY.md](SECURITY.md) の手順に従ってください。
 
-標準ライブラリで足りる場合は依存を追加しません。追加時は `golang.org/x/*` や quic-go など、広く利用され現在も保守されるモジュールを優先します。依存には最新の安定リリースを選び、プレリリースは採用しません。更新時は `go get -u ./...` と `go mod tidy` を実行し、Go 公式の `govulncheck` で到達可能な既知の脆弱性を確認します。CI の Actions はリリースの完全なコミット SHA に固定し、Dependabot で週次確認します。
+標準ライブラリで足りる場合は依存を追加しません。追加時は `golang.org/x/*` や quic-go など、広く利用され現在も保守されるモジュールを優先します。依存には最新の安定リリースを選び、プレリリースは採用しません。更新時は `go get -u ./...` と `go mod tidy` を実行し、Go 公式の `govulncheck` で到達可能な既知の脆弱性を確認します。CI の Actions はリリースの完全なコミット SHA に固定し、Go モジュールと Actions の更新は Renovate で確認します。
 
 提供いただいた変更は Apache-2.0 で受け入れ、同じライセンスで配布します。CLA の締結は不要です。
 
