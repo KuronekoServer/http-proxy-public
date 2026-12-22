@@ -43,6 +43,9 @@ override_dh_auto_install:
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --restart-after-upgrade
 
+# Go emits compressed DWARF, which dwz cannot process.
+override_dh_dwz:
+
 override_dh_strip:
 	dh_strip --no-automatic-dbgsym
 
