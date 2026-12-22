@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>kproxy 管理画面</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="header">
+    <div class="frame">
+      <a class="brand" href="#overview">kproxy <span>管理画面</span></a>
+      <nav aria-label="管理メニュー">
+        <a href="#overview" aria-current="page">概要</a>
+        <a href="#sessions">セッション</a>
+        <a href="#clients">利用者</a>
+        <a href="#bans">BAN</a>
+        <a href="#logs">アクセスログ</a>
+        <a href="#settings">設定</a>
+      </nav>
+    </div>
+  </header>
+  <main class="frame">
+    <noscript><p>管理画面を利用するには JavaScript を有効にしてください。</p></noscript>
+    <p id="message" role="status" hidden></p>
+    <section id="overview" aria-labelledby="overview-title">
+      <div class="heading">
+        <h1 id="overview-title" tabindex="-1">概要</h1>
+        <label class="refresh"><input id="auto-refresh" type="checkbox" checked> 10秒ごとに更新</label>
+      </div>
+      <dl id="metrics" class="metrics"></dl>
+      <h2>過去1時間</h2>
+      <div id="charts" class="charts"></div>
+      <div class="summaries">
+        <div class="panel">
+          <h2>リスナー別のアクティブ接続</h2>
+          <dl id="listeners" class="pairs"></dl>
+        </div>
+        <div class="panel">
+          <h2>拒否理由別の累計</h2>
+          <dl id="denials" class="pairs"></dl>
+        </div>
+      </div>
+    </section>
+    <section id="sessions" aria-labelledby="sessions-title" hidden>
+      <h1 id="sessions-title" tabindex="-1">アクティブセッション</h1>
+      <form id="session-form" class="toolbar">
+        <label>絞り込み<input name="filter" type="search" placeholder="利用者、受付、宛先、ID" maxlength="240"></label>
+        <button type="submit">表示</button>
+      </form>
+      <p>通信量が多い順に最大200件を表示します。</p>
+      <div id="sessions-table"></div>
+    </section>
+    <section id="clients" aria-labelledby="clients-title" hidden>
+      <h1 id="clients-title" tabindex="-1">上位の利用者</h1>
+      <p>アクティブ接続数、拒否数の順に最大100件を表示します。</p>
+      <div id="clients-table"></div>
+    </section>
+    <section id="bans" aria-labelledby="bans-title" hidden>
+      <h1 id="bans-title" tabindex="-1">BAN</h1>
+      <form id="ban-form" class="panel">
+        <h2>BAN を追加</h2>
+        <div class="fields">
+          <label>IP アドレス / CIDR<input name="prefix" placeholder="192.0.2.0/24" maxlength="70" required></label>
+          <label>期間（秒、0は無期限）<input name="duration_seconds" type="number" min="0" step="1" value="3600" required></label>
+          <label>理由<input name="reason" maxlength="512" required></label>
+        </div>
+        <button type="submit" class="danger">BAN を追加</button>
+      </form>
+      <div id="bans-table"></div>
+    </section>
+    <section id="logs" aria-labelledby="logs-title" hidden>
+      <h1 id="logs-title" tabindex="-1">アクセスログ</h1>
+      <p>検索時刻はサーバーのタイムゾーン <strong id="log-zone">—</strong> で入力します。</p>
+      <form id="log-form" class="panel">
+        <div class="fields">
+          <label>開始日時<input name="from" type="datetime-local" step="0.001"></label>
+          <label>終了日時<input name="to" type="datetime-local" step="0.001"></label>
+          <label>利用者 IP / CIDR<input name="client_ip" maxlength="70"></label>
+          <label>利用者ポート<input name="client_port" type="number" min="1" max="65535"></label>
+          <label>接続先ホスト名<input name="dest_host" maxlength="253"></label>
+          <label>接続先 IP / CIDR<input name="dest_ip" maxlength="70"></label>
+          <label>接続先ポート<input name="dest_port" type="number" min="1" max="65535"></label>
+          <label>プロキシ発信元 IP / CIDR<input name="out_ip" maxlength="70"></label>
+          <label>プロキシ発信元ポート<input name="out_port" type="number" min="1" max="65535"></label>
+          <label>接続 ID<input name="conn_id" maxlength="80"></label>
+          <label>処理結果<input name="result" placeholder="OK など" maxlength="80"></label>
+        </div>
+        <div class="actions">
+          <button type="submit">検索</button>
+          <button type="button" class="secondary" data-export="csv">CSV</button>
+          <button type="button" class="secondary" data-export="text">テキスト報告書</button>
+          <button type="button" class="secondary" data-export="jsonl">元の JSONL</button>
+        </div>
+      </form>
+      <div class="toolbar">
+        <button type="button" class="secondary" id="verify">ログの完全性を検証</button>
+      </div>
+      <div id="verify-result" role="status" hidden></div>
+      <p id="result-count" role="status"></p>
+      <div id="logs-table"></div>
+    </section>
+    <section id="settings" aria-labelledby="settings-title" hidden>
+      <h1 id="settings-title" tabindex="-1">設定</h1>
+      <p>バージョン <code id="version">—</code></p>
+      <pre id="configuration" class="panel" tabindex="0" aria-label="現在の設定"></pre>
+    </section>
+  </main>
+</body>
+</html>

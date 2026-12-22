@@ -1,0 +1,144 @@
+# kproxy
+
+Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、HTTP/3、SOCKS5 の中継を提供します。運営者向けの日本語ダッシュボードから、稼働状況、利用者、通信制限、アクセスログを確認できます。
+
+- HTTP 転送、CONNECT による TCP トンネル、HTTP/1.1 の WebSocket Upgrade
+- 接続元と宛先ごとの接続・帯域制限、要求レート制限、自動 BAN、宛先 ACL、QUIC Retry
+- 日英の案内・エラー表示、`Proxy-Status`、`/.well-known/security.txt`、バージョン非表示
+- 送受両側の IP とポートを記録する日次ログ、SHA-256 ハッシュチェーン、CSV・テキスト・元の JSONL 出力
+- Go バイナリに埋め込まれた管理画面。フロントエンドのビルドや外部 CDN は不要です。
+
+## ビルドと起動
+
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。
+
+```sh
+go build -trimpath -ldflags "-s -w -X github.com/KuronekoServer/http-proxy-public/internal/version.Version=v0.1.0" -o kproxy ./cmd/kproxy
+cp config.example.yaml config.yaml
+./kproxy serve -config config.yaml
+```
+
+別のターミナルから HTTP 転送と SOCKS5 を確認できます。
+
+```sh
+curl --proxy http://127.0.0.1:8080 https://example.com/
+curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+```
+
+設定例ではリスナーと利用元の両方をループバックに限定しています。運営情報を設定し、許可する利用元の範囲を決めてから公開してください。利用元 ACL の `allow_client_cidrs: []` は全許可です。既定の HTTP 受付を無効にする場合は `listen.http: []` を明示してください。
+
+## リスナーとクライアント
+
+ポートは構成例です。同じ数字を使う場合でも TCP と UDP の公開設定は個別に行います。
+
+| 設定 | ポート例 | プロキシまでの通信 | 対応クライアント例 |
+| --- | --- | --- | --- |
+| `listen.http` | 8080/TCP | 平文 HTTP/1.1 | curl の `--proxy http://…`、ブラウザーの HTTP プロキシ設定 |
+| `listen.https` | 8443/TCP | TLS、ALPN で HTTP/1.1 または HTTP/2 | HTTP/2 対応ビルドの curl の `--proxy-http2 --proxy https://…`、HTTPS プロキシを指定した Chromium |
+| `listen.http3` | 8443/UDP | QUIC、HTTP/3 | HTTP/3 プロキシ対応を有効にした curl 8.21.0 以降の実験的な `--proxy-http3 --proxy https://…` |
+| `listen.socks5` | 1080/TCP | 平文 SOCKS5 | curl の `--proxy socks5h://…` |
+| `listen.socks5_tls` | 1081/TCP | TLS 内の SOCKS5 | TLS クライアントモードの stunnel と、ローカルの stunnel に接続する SOCKS5 クライアント |
+| `dashboard.listen` | 9090/TCP | HTTPS またはローカル HTTP | ブラウザー。初期状態では無効 |
+
+一般のブラウザーや配布版 curl で使える HTTP/3 プロキシは限られます。宛先との HTTP/3 対応と、プロキシへの HTTP/3 対応は別々に確認してください。通常の curl やブラウザーの SOCKS5 設定は平文の SOCKS5 を使います。stunnel を使う場合はループバックで受け付け、`verifyChain = yes` と `checkHost` でプロキシ証明書を検証してください。 [curl マニュアル](https://curl.se/docs/manpage.html) · [Chromium のプロキシ仕様](https://chromium.googlesource.com/chromium/src/+/main/net/docs/proxy.md) · [stunnel の認証設定](https://www.stunnel.org/auth.html)
+
+SOCKS5 は CONNECT のみを受け付けます。HTTP/3 の CONNECT-UDP、拡張 CONNECT、SOCKS5 の BIND と UDP ASSOCIATE は未対応です。CONNECT や SOCKS5 のトンネル内で行われる TLS 通信は中継します。
+
+## 設定
+
+全項目は [config.example.yaml](config.example.yaml) に記載しています。
+
+| 設定 | 用途 |
+| --- | --- |
+| `server` | 運営者名、通報連絡先、表示名、タイムゾーン、自身の外部 IP |
+| `listen`、`tls` | プロトコルごとの受付アドレス、PEM 証明書と秘密鍵 |
+| `limits`、`acl`、`socks5` | 接続・帯域・時間の上限、利用元と宛先の許可・拒否範囲 |
+| `autoban` | 自動 BAN のしきい値、期間、免除対象。自動と手動の BAN を同じ状態ファイルに保存 |
+| `log` | ログの保存先、保管期間、ハッシュ、URL と User-Agent の記録範囲 |
+| `dashboard` | 管理リスナー、管理者の資格情報、接続元許可リスト |
+
+証明書と秘密鍵を更新すると、次回以降の TLS ハンドシェイク時に再読込します。その他の設定は再起動で反映します。
+
+### Squid の設定との対応
+
+| Squid | kproxy | 用途 |
+| --- | --- | --- |
+| `visible_hostname` | `server.visible_hostname` | 表示する運営ホスト名 |
+| `cache_mgr` | `server.abuse_contact` | 案内に掲載する連絡先 |
+| `httpd_suppress_version_string` | `server.suppress_version` | プロキシの案内・応答のバージョン文字列 |
+| `via`、`forwarded_for` | `server.via`、`server.forwarded_for` | 転送時の Via と X-Forwarded-For |
+| `http_port`、`https_port` | `listen.http`、`listen.https`、`tls.*` | 平文・TLS リスナー |
+| `acl Safe_ports`、`acl SSL_ports` | `acl.allowed_ports`、`acl.connect_ports` | 通常の転送・CONNECT の許可ポート |
+| `acl … src`、`acl … dst`、`acl … dstdomain` と `http_access` | `acl.allow_client_cidrs`、`acl.deny_client_cidrs`、`acl.deny_dest_cidrs`、`acl.deny_domains` | 利用元と接続先のアクセス制御 |
+| `request_header_max_size` | `limits.max_header_bytes` | ヘッダーのサイズ上限 |
+| `strip_query_terms` | `log.strip_query` | URL クエリをログから除外 |
+| `access_log` | `log.dir`、`log.retention_days`、`log.hash_chain` | 日次 JSONL の保存と保全 |
+
+### 管理画面を開く
+
+`./kproxy hash-password` でパスワードを入力し、生成された bcrypt ハッシュを設定します。
+
+```yaml
+dashboard:
+  enabled: true
+  listen: "127.0.0.1:9090"
+  username: admin
+  password_hash: 'ここを生成されたハッシュで置き換える'
+  allowed_cidrs: ["127.0.0.1/32", "::1/128"]
+  tls: false
+```
+
+起動後に [http://127.0.0.1:9090/](http://127.0.0.1:9090/) を開き、設定したユーザー名と元のパスワードで認証します。別ホストからは SSH ポート転送を使うか、管理ネットワークのアドレスに限定してリッスンし、`tls: true` と証明書を設定してください。CIDR は直近の接続元 IP で判定します。
+
+概要は10秒ごとに更新され、直近1時間の時系列を表示します。セッションの切断、利用者の BAN、BAN の一覧・追加・解除、アクセスログの検索・出力・検証が行えます。BAN した利用者の既存トンネルを終了するにはセッション画面から切断します。管理画面内のバージョンは「設定」に表示されます。操作監査とログ照会の詳細は [ログ運用ガイド](docs/LOGGING.md) を参照してください。
+
+## 悪用と過負荷への対策
+
+- 接続と要求の頻度、同時接続数、送受信帯域を制限します。帯域は利用者単位と宛先単位で集計し、IPv6 はプレフィックス単位で計上します。HTTP/2 と HTTP/3 のストリーム数も制限します。
+- 利用元、ドメイン、宛先 IP、ポートを検査します。DNS の応答 IP を検査し、その検査済み IP に接続します。ホスト自身と特殊用途 IP への転送を制限してください。公開運用では送信側ファイアウォールでも制限をかけます。
+- QUIC Retry による送信元確認、ヘッダーと接続のタイムアウト、トンネルの最大継続時間、繰り返し違反への自動 BAN を使います。大量のトラフィックで回線が飽和するケースには上位回線側の対策が必要です。
+
+## 運用と配布
+
+- Linux はファイル記述子の上限を引き上げてください。systemd 例では `LimitNOFILE=1048576` を設定します。直接起動する場合は `ulimit -n` を確認し、期待する同時接続数に合わせます。
+- 証跡の発信元を照合しやすくするため、可能な限り NAT を介さず運用してください。NAT を使う環境では外部向けの自身の IP を `server.self_addresses` に追加し、ポート変換の記録も保管してください。
+- 証跡に使うサーバーは **NTP で常時時刻同期**し、同期状態とずれを監視してください。DNS には信頼できるローカルのキャッシュリゾルバーを使います。
+- ログ保存先は1プロセスで使用し、空き容量と書き込みエラーを監視してください。停止には SIGTERM または Ctrl+C を使います。
+- 日本で公開プロキシを運営する場合、提供形態によって **電気通信事業の届出**などが必要になることがあります。ログの保全・開示は通信の秘密に配慮し、捜査関係事項照会や令状などの法的手続に沿って判断してください。運用開始前や照会対応時は管轄の総合通信局や電気通信・個人情報に詳しい弁護士へ確認してください。 [電気通信事業法](https://laws.e-gov.go.jp/law/359AC0000000086) · [e-Gov の届出案内](https://shinsei.e-gov.go.jp/recept/procedure/lists/procedureInformation?gtaTetCd=145181GA00001) · [刑事訴訟法](https://laws.e-gov.go.jp/law/323AC0000000131)
+
+### systemd
+
+専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。書き込み先は `/var/lib/kproxy` です。設定例の相対パス `logs` と `bans.json` はこのディレクトリを基準にします。
+
+```sh
+sudo install -m 0644 deploy/kproxy.service /etc/systemd/system/kproxy.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kproxy.service
+```
+
+### Docker
+
+コンテナ内で HTTP を受けるには、コンテナ用 YAML の `listen.http` を `[":8080"]` に変更し、`acl.allow_client_cidrs` にコンテナから見える許可済みクライアントの範囲を指定してください。設定ファイルは UID 65532 から読み取り可能にし、ホスト側の状態ディレクトリは同 UID から書き込み可能にします。
+
+```sh
+docker build --build-arg VERSION=v0.1.0 -t kproxy:local .
+docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --ulimit nofile=1048576:1048576 -p 127.0.0.1:8080:8080/tcp \
+  --mount type=bind,src="$PWD/config.container.yaml",dst=/etc/kproxy/config.yaml,readonly \
+  --mount type=bind,src="$PWD/kproxy-state",dst=/var/lib/kproxy \
+  kproxy:local
+```
+
+有効にしたリスナーのポートだけを公開してください。TLS は PEM ファイルを読み取り専用でマウントし、HTTP/3 には UDP を指定します。ログ、BAN は書き込み可能な永続領域に置きます。複数インスタンスで同じログ・BAN ファイルを共有せず、インスタンスごとに状態領域を割り当ててください。
+
+## コントリビュートと依存パッケージ方針
+
+変更を提出する前に `go vet ./...`、`go test ./...`、`go mod verify` を実行してください。脆弱性の報告は [SECURITY.md](SECURITY.md) の手順に従ってください。
+
+標準ライブラリで足りる場合は依存を追加しません。追加時は `golang.org/x/*` や quic-go など、広く利用され現在も保守されるモジュールを優先します。依存には最新の安定リリースを選び、プレリリースは採用しません。更新時は `go get -u ./...` と `go mod tidy` を実行し、Go 公式の `govulncheck` で到達可能な既知の脆弱性を確認します。CI の Actions はリリースの完全なコミット SHA に固定し、Dependabot で週次確認します。
+
+提供いただいた変更は Apache-2.0 で受け入れ、同じライセンスで配布します。CLA の締結は不要です。
+
+## ライセンス
+
+[Apache License 2.0](LICENSE)。第三者ライセンスの表示は [NOTICE](NOTICE) を参照してください。

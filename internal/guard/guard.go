@@ -1,0 +1,642 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KuronekoServer
+
+// Package guard implements the abuse protections of the proxy: client ACLs,
+// bans, per-client connection/request/bandwidth limits, per-destination limits
+// (so the proxy cannot be used to flood a single target) and destination ACLs.
+package guard
+
+import (
+	"bufio"
+	"context"
+	"net/netip"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/net/idna"
+	"golang.org/x/time/rate"
+
+	"github.com/KuronekoServer/http-proxy-public/internal/config"
+)
+
+// Reason is a machine-readable result code. It is written to the access log
+// and shown on error pages. The empty Reason means "allowed".
+type Reason string
+
+const (
+	OK              Reason = ""
+	Banned          Reason = "DENIED_BANNED"
+	ClientDenied    Reason = "DENIED_CLIENT_ACL"
+	ServerFull      Reason = "DENIED_SERVER_FULL"
+	TooManyConns    Reason = "DENIED_CLIENT_CONN_LIMIT"
+	ConnRateLimited Reason = "DENIED_CLIENT_CONN_RATE"
+	ReqRateLimited  Reason = "DENIED_CLIENT_REQUEST_RATE"
+	PortDenied      Reason = "DENIED_PORT"
+	DestIPDenied    Reason = "DENIED_DEST_IP"
+	DomainDenied    Reason = "DENIED_DOMAIN"
+	SelfDenied      Reason = "DENIED_LOOP"
+	DestBusy        Reason = "DENIED_DEST_CONN_LIMIT"
+	DestRateLimited Reason = "DENIED_DEST_RATE"
+	MethodDenied    Reason = "DENIED_METHOD"
+	BadRequest      Reason = "ERR_BAD_REQUEST"
+	DNSFailure      Reason = "ERR_DNS"
+	ConnectFailed   Reason = "ERR_CONNECT"
+	ConnectTimeout  Reason = "ERR_CONNECT_TIMEOUT"
+	UpstreamError   Reason = "ERR_UPSTREAM"
+	ClientClosed    Reason = "CLIENT_CLOSED"
+	Killed          Reason = "KILLED_BY_ADMIN"
+	TunnelIdle      Reason = "TUNNEL_IDLE_TIMEOUT"
+	TunnelMaxTime   Reason = "TUNNEL_MAX_DURATION"
+	Success         Reason = "OK"
+)
+
+// Kind distinguishes the port policies.
+type Kind int
+
+const (
+	KindHTTP Kind = iota
+	KindConnect
+	KindSOCKS
+)
+
+const nShards = 64
+
+type clientState struct {
+	conns    int
+	connLim  *rate.Limiter
+	reqLim   *rate.Limiter
+	bwLim    *Bandwidth
+	vCount   int
+	vStart   time.Time
+	lastSeen time.Time
+	total    uint64
+	denied   uint64
+}
+
+type destState struct {
+	bwLim    *Bandwidth
+	conns    int
+	lim      *rate.Limiter
+	lastSeen time.Time
+}
+
+type clientShard struct {
+	mu sync.Mutex
+	m  map[netip.Addr]*clientState
+}
+
+type destShard struct {
+	mu sync.Mutex
+	m  map[netip.Addr]*destState
+}
+
+// ViolationHook is called when a client is auto-banned.
+type ViolationHook func(b Ban)
+
+type Guard struct {
+	clock  atomic.Pointer[tick]
+	cfg    *config.Config
+	global atomic.Int64
+
+	clients [nShards]clientShard
+	dests   [nShards]destShard
+
+	allowClients *PrefixSet
+	denyClients  *PrefixSet
+	denyDests    *PrefixSet
+	exempt       *PrefixSet
+	self         map[netip.Addr]struct{}
+	domains      map[string]struct{}
+	httpPorts    map[int]bool
+	connectPorts map[int]bool
+	socksPorts   map[int]bool
+
+	bans  *banList
+	OnBan ViolationHook
+}
+
+// New builds a Guard. selfAddrs are this host's own addresses (loop prevention).
+func New(cfg *config.Config, selfAddrs []netip.Addr) (*Guard, error) {
+	g := &Guard{cfg: cfg, self: map[netip.Addr]struct{}{}, domains: map[string]struct{}{}}
+	g.clock.Store(&tick{time.Now(), make(chan struct{})})
+	for i := range g.clients {
+		g.clients[i].m = make(map[netip.Addr]*clientState)
+		g.dests[i].m = make(map[netip.Addr]*destState)
+	}
+	var err error
+	if g.allowClients, err = prefixSetOf(cfg.ACL.AllowClientCIDRs); err != nil {
+		return nil, err
+	}
+	if g.denyClients, err = prefixSetOf(cfg.ACL.DenyClientCIDRs); err != nil {
+		return nil, err
+	}
+	if g.denyDests, err = prefixSetOf(cfg.ACL.DenyDestCIDRs); err != nil {
+		return nil, err
+	}
+	if g.exempt, err = prefixSetOf(cfg.AutoBan.ExemptCIDRs); err != nil {
+		return nil, err
+	}
+	for _, a := range selfAddrs {
+		g.self[a.Unmap()] = struct{}{}
+	}
+	for _, s := range cfg.Server.SelfAddresses {
+		if a, err := netip.ParseAddr(s); err == nil {
+			g.self[a.Unmap()] = struct{}{}
+		}
+	}
+	for _, d := range cfg.ACL.DenyDomains {
+		g.addDomain(d)
+	}
+	if cfg.ACL.DenyDomainsFile != "" {
+		if err := g.loadDomainFile(cfg.ACL.DenyDomainsFile); err != nil {
+			return nil, err
+		}
+	}
+	g.httpPorts = portSet(cfg.ACL.AllowedPorts)
+	g.connectPorts = portSet(cfg.ACL.ConnectPorts)
+	g.socksPorts = portSet(cfg.SOCKS5.AllowedPorts)
+	g.bans, err = loadBans(cfg.AutoBan.StateFile)
+	if err != nil {
+		return nil, err
+	}
+	return g, nil
+}
+
+func prefixSetOf(ss []string) (*PrefixSet, error) {
+	ps := make([]netip.Prefix, 0, len(ss))
+	for _, s := range ss {
+		p, err := config.ParsePrefix(s)
+		if err != nil {
+			return nil, err
+		}
+		ps = append(ps, p)
+	}
+	return NewPrefixSet(ps), nil
+}
+
+func portSet(ports []int) map[int]bool {
+	m := make(map[int]bool, len(ports))
+	for _, p := range ports {
+		m[p] = true
+	}
+	return m
+}
+
+func (g *Guard) addDomain(d string) {
+	d = strings.ToLower(strings.TrimSpace(d))
+	d = strings.TrimPrefix(d, "*.")
+	d = strings.TrimPrefix(d, ".")
+	d = strings.TrimSuffix(d, ".")
+	if ascii, err := idna.Lookup.ToASCII(d); err == nil {
+		d = ascii
+	}
+	if d != "" && !strings.HasPrefix(d, "#") {
+		g.domains[d] = struct{}{}
+	}
+}
+
+func (g *Guard) loadDomainFile(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		// Accept hosts-file style lines ("0.0.0.0 bad.example") as well as plain domains.
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		g.addDomain(fields[len(fields)-1])
+	}
+	return sc.Err()
+}
+
+func shardOf(a netip.Addr) int {
+	b := a.As16()
+	var h uint32 = 2166136261
+	for _, c := range b {
+		h ^= uint32(c)
+		h *= 16777619
+	}
+	return int(h % nShards)
+}
+
+// ClientKey groups IPv6 clients by prefix (default /64) so that one subscriber
+// cannot evade per-client limits by rotating addresses inside their prefix.
+func (g *Guard) ClientKey(a netip.Addr) netip.Addr {
+	a = a.Unmap()
+	if a.Is6() {
+		if p, err := a.Prefix(g.cfg.Limits.IPv6PrefixLen); err == nil {
+			return p.Addr()
+		}
+	}
+	return a
+}
+
+// KeyPrefix returns the prefix that ClientKey(a) stands for.
+func (g *Guard) KeyPrefix(a netip.Addr) netip.Prefix {
+	k := g.ClientKey(a)
+	if k.Is6() {
+		return netip.PrefixFrom(k, g.cfg.Limits.IPv6PrefixLen)
+	}
+	return netip.PrefixFrom(k, 32)
+}
+
+func (g *Guard) isExempt(a netip.Addr) bool { return g.exempt.Contains(a) }
+
+func (g *Guard) client(key netip.Addr, now time.Time) (*clientShard, *clientState) {
+	sh := &g.clients[shardOf(key)]
+	sh.mu.Lock()
+	st := sh.m[key]
+	if st == nil {
+		if len(sh.m) >= 8192 {
+			return sh, nil
+		}
+		l := g.cfg.Limits
+		st = &clientState{}
+		if l.PerIPConnRate > 0 {
+			st.connLim = rate.NewLimiter(rate.Limit(l.PerIPConnRate), max(l.PerIPConnBurst, 1))
+		}
+		if l.PerIPRequestRate > 0 {
+			st.reqLim = rate.NewLimiter(rate.Limit(l.PerIPRequestRate), max(l.PerIPRequestBurst, 1))
+		}
+		st.bwLim = g.bandwidth(int64(l.PerIPBandwidth))
+		sh.m[key] = st
+	}
+	st.lastSeen = now
+	return sh, st
+}
+
+// AdmitConn is called for every accepted TCP connection / QUIC connection.
+// On success the returned release func must be called exactly once when the
+// connection closes.
+func (g *Guard) AdmitConn(a netip.Addr) (release func(), r Reason) {
+	a = a.Unmap()
+	if g.allowClients.Len() > 0 && !g.allowClients.Contains(a) {
+		return nil, ClientDenied
+	}
+	if g.denyClients.Contains(a) {
+		return nil, ClientDenied
+	}
+	if g.bans.contains(a) {
+		return nil, Banned
+	}
+	if n := g.global.Add(1); g.cfg.Limits.MaxConnections > 0 && n > int64(g.cfg.Limits.MaxConnections) {
+		g.global.Add(-1)
+		return nil, ServerFull
+	}
+	exempt := g.isExempt(a)
+	key := g.ClientKey(a)
+	now := time.Now()
+	sh, st := g.client(key, now)
+	if st == nil {
+		g.global.Add(-1)
+		sh.mu.Unlock()
+		return nil, ServerFull
+	}
+	if !exempt {
+		if max := g.cfg.Limits.PerIPMaxConnections; max > 0 && st.conns >= max {
+			r = TooManyConns
+		} else if st.connLim != nil && !st.connLim.AllowN(now, 1) {
+			r = ConnRateLimited
+		}
+	}
+	if r != OK {
+		g.global.Add(-1)
+		st.denied++
+		sh.mu.Unlock()
+		g.Violation(a, r)
+		return nil, r
+	}
+	st.conns++
+	st.total++
+	sh.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.global.Add(-1)
+			sh.mu.Lock()
+			if s := sh.m[key]; s != nil && s.conns > 0 {
+				s.conns--
+				s.lastSeen = time.Now()
+			}
+			sh.mu.Unlock()
+		})
+	}, OK
+}
+
+// AllowRequest applies the per-client request rate (HTTP requests, CONNECT,
+// SOCKS commands).
+func (g *Guard) AllowRequest(a netip.Addr) Reason {
+	if g.IsBanned(a) {
+		return Banned
+	}
+	if g.isExempt(a) {
+		return OK
+	}
+	now := time.Now()
+	sh, st := g.client(g.ClientKey(a), now)
+	if st == nil {
+		sh.mu.Unlock()
+		return ServerFull
+	}
+	ok := st.reqLim == nil || st.reqLim.AllowN(now, 1)
+	if !ok {
+		st.denied++
+	}
+	sh.mu.Unlock()
+	if !ok {
+		g.Violation(a, ReqRateLimited)
+		return ReqRateLimited
+	}
+	return OK
+}
+
+// Bandwidth returns the shared per-client bandwidth limiter, or nil.
+func (g *Guard) Bandwidth(a netip.Addr) *Bandwidth {
+	if g.cfg.Limits.PerIPBandwidth <= 0 || g.isExempt(a) {
+		return nil
+	}
+	sh, st := g.client(g.ClientKey(a), time.Now())
+	if st == nil {
+		sh.mu.Unlock()
+		return nil
+	}
+	l := st.bwLim
+	sh.mu.Unlock()
+	return l
+}
+
+// CheckPort applies the port allow-lists (Squid: Safe_ports / SSL_ports).
+func (g *Guard) CheckPort(port int, k Kind) Reason {
+	var m map[int]bool
+	switch k {
+	case KindHTTP:
+		m = g.httpPorts
+	case KindConnect:
+		m = g.connectPorts
+	default:
+		m = g.socksPorts
+	}
+	if m[port] {
+		return OK
+	}
+	return PortDenied
+}
+
+// CheckDomain matches host and all of its parent domains against the deny list.
+func (g *Guard) CheckDomain(host string) Reason {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(g.cfg.Server.VisibleHostname, ".")) {
+		return SelfDenied
+	}
+	if len(g.domains) == 0 {
+		return OK
+	}
+	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	for {
+		if _, ok := g.domains[h]; ok {
+			return DomainDenied
+		}
+		i := strings.IndexByte(h, '.')
+		if i < 0 {
+			return OK
+		}
+		h = h[i+1:]
+	}
+}
+
+func (g *Guard) IsSelf(ip netip.Addr) bool { _, ok := g.self[ip.Unmap()]; return ok }
+
+func destKey(ip netip.Addr) netip.Addr {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		p, _ := ip.Prefix(64)
+		return p.Addr()
+	}
+	return ip
+}
+
+// Charge pooled HTTP requests against the same budget as fresh connections.
+func (g *Guard) AllowReuse(ip netip.Addr) bool {
+	ip = destKey(ip)
+	sh := &g.dests[shardOf(ip)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	st := sh.m[ip]
+	return st == nil || st.lim == nil || st.lim.Allow()
+}
+
+// CheckDestIP rejects destinations that are this host, internal or configured as denied.
+func (g *Guard) CheckDestIP(ip netip.Addr) Reason {
+	ip = ip.Unmap()
+	if _, ok := g.self[ip]; ok || !ip.IsValid() || ip.Zone() != "" || ip.IsUnspecified() {
+		return SelfDenied
+	}
+	if g.cfg.ACL.DenyPrivateDestinations && IsSpecialPurpose(ip) {
+		return DestIPDenied
+	}
+	if g.denyDests.Contains(ip) {
+		return DestIPDenied
+	}
+	return OK
+}
+
+// AcquireDest limits concurrent connections and the connection rate towards a
+// single destination (IPv6 /64), across all clients.
+func (g *Guard) AcquireDest(ip netip.Addr) (release func(), r Reason) {
+	release, _, r = g.AcquireDial(ip)
+	return release, r
+}
+
+func (g *Guard) AcquireDial(ip netip.Addr) (func(), *Bandwidth, Reason) {
+	l := g.cfg.Limits
+	ip = destKey(ip)
+	now := time.Now()
+	sh := &g.dests[shardOf(ip)]
+	sh.mu.Lock()
+	st := sh.m[ip]
+	if st == nil {
+		// Limit state even when a client cycles through fresh target IPs.
+		if len(sh.m) >= 8192 {
+			sh.mu.Unlock()
+			return nil, nil, DestBusy
+		}
+		st = &destState{bwLim: g.bandwidth(int64(l.PerDestBandwidth))}
+		if l.PerDestConnRate > 0 {
+			st.lim = rate.NewLimiter(rate.Limit(l.PerDestConnRate), max(l.PerDestConnBurst, 1))
+		}
+		sh.m[ip] = st
+	}
+	st.lastSeen = now
+	if l.PerDestMaxConnections > 0 && st.conns >= l.PerDestMaxConnections {
+		sh.mu.Unlock()
+		return nil, nil, DestBusy
+	}
+	if st.lim != nil && !st.lim.AllowN(now, 1) {
+		sh.mu.Unlock()
+		return nil, nil, DestRateLimited
+	}
+	st.conns++
+	sh.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			sh.mu.Lock()
+			if s := sh.m[ip]; s != nil && s.conns > 0 {
+				s.conns--
+				s.lastSeen = time.Now()
+			}
+			sh.mu.Unlock()
+		})
+	}, st.bwLim, OK
+}
+
+// Violation records an abusive event and bans the client prefix once it
+// exceeds autoban.violations within autoban.window.
+func (g *Guard) Violation(a netip.Addr, r Reason) {
+	ab := g.cfg.AutoBan
+	if !ab.Enabled || g.isExempt(a) {
+		return
+	}
+	key := g.ClientKey(a)
+	now := time.Now()
+	sh, st := g.client(key, now)
+	if st == nil {
+		sh.mu.Unlock()
+		return
+	}
+	if now.Sub(st.vStart) > ab.Window.Duration {
+		st.vStart = now
+		st.vCount = 0
+	}
+	st.vCount++
+	trip := st.vCount == ab.Violations
+	if trip {
+		st.vCount = 0
+		st.vStart = now
+	}
+	sh.mu.Unlock()
+	if trip {
+		b := g.Ban(g.KeyPrefix(a), ab.BanDuration.Duration, "auto: "+string(r), "auto")
+		if g.OnBan != nil {
+			g.OnBan(b)
+		}
+	}
+}
+
+// Ban adds or replaces a ban. d <= 0 means permanent.
+func (g *Guard) Ban(p netip.Prefix, d time.Duration, reason, source string) Ban {
+	return g.bans.add(p, d, reason, source)
+}
+
+func (g *Guard) Unban(p netip.Prefix) bool  { return g.bans.remove(p) }
+func (g *Guard) Bans() []Ban                { return g.bans.list() }
+func (g *Guard) IsBanned(a netip.Addr) bool { return g.bans.contains(a) }
+func (g *Guard) GlobalConns() int64         { return g.global.Load() }
+
+// ClientInfo is a snapshot for the dashboard.
+type ClientInfo struct {
+	Key        string    `json:"key"`
+	Conns      int       `json:"conns"`
+	Total      uint64    `json:"total"`
+	Denied     uint64    `json:"denied"`
+	Violations int       `json:"violations"`
+	LastSeen   time.Time `json:"last_seen"`
+}
+
+// TopClients returns the n clients with the most active connections.
+func (g *Guard) TopClients(n int) []ClientInfo {
+	var out []ClientInfo
+	for i := range g.clients {
+		sh := &g.clients[i]
+		sh.mu.Lock()
+		for k, st := range sh.m {
+			if st.conns == 0 && st.denied == 0 {
+				continue
+			}
+			key := k.String()
+			if k.Is6() {
+				key += "/" + itoa(g.cfg.Limits.IPv6PrefixLen)
+			}
+			out = append(out, ClientInfo{Key: key, Conns: st.conns, Total: st.total, Denied: st.denied, Violations: st.vCount, LastSeen: st.lastSeen})
+		}
+		sh.mu.Unlock()
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Conns != out[j].Conns {
+			return out[i].Conns > out[j].Conns
+		}
+		return out[i].Denied > out[j].Denied
+	})
+	if n > 0 && len(out) > n {
+		out = out[:n]
+	}
+	return out
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var b [20]byte
+	n := len(b)
+	for i > 0 {
+		n--
+		b[n] = byte('0' + i%10)
+		i /= 10
+	}
+	return string(b[n:])
+}
+
+// Run removes idle state and expired bans until ctx is done.
+func (g *Guard) Run(ctx context.Context) {
+	var ticks <-chan time.Time
+	if g.cfg.Limits.PerIPBandwidth > 0 || g.cfg.Limits.PerDestBandwidth > 0 {
+		clock := time.NewTicker(25 * time.Millisecond)
+		defer clock.Stop()
+		ticks = clock.C
+	}
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticks:
+			prev := g.clock.Swap(&tick{now, make(chan struct{})})
+			close(prev.next)
+		case now := <-t.C:
+			idle := 10 * time.Minute
+			for i := range g.clients {
+				sh := &g.clients[i]
+				sh.mu.Lock()
+				for k, st := range sh.m {
+					if st.conns == 0 && now.Sub(st.lastSeen) > idle {
+						delete(sh.m, k)
+					}
+				}
+				sh.mu.Unlock()
+				dh := &g.dests[i]
+				dh.mu.Lock()
+				for k, st := range dh.m {
+					if st.conns == 0 && now.Sub(st.lastSeen) > idle {
+						delete(dh.m, k)
+					}
+				}
+				dh.mu.Unlock()
+			}
+			g.bans.expire(now)
+		}
+	}
+}

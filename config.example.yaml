@@ -1,0 +1,82 @@
+# この設定例はローカル接続専用です。公開前に運営情報と ACL を設定してください。
+server:
+  visible_hostname: proxy.example.com # 案内・応答に表示する運営ホスト名
+  operator_name: Example # 案内ページに表示する運営者名
+  abuse_contact: abuse@example.com # 不正利用の窓口メールアドレス
+  policy_url: https://example.com/policy # 利用方針の URL。空文字で省略
+  suppress_version: true # プロキシの案内・応答でバージョンを隠す
+  via: true # HTTP 転送に Via を付ける
+  forwarded_for: "on" # on: IP 追加、off: unknown 追加、delete: 削除、transparent: 維持
+  timezone: Asia/Tokyo # 日次ログの区切りと管理画面のログ検索に使う IANA タイムゾーン
+  self_addresses: [] # 自身への転送を防ぐ追加 IP。NAT 配下では外向き公開 IP も列挙
+
+listen:
+  http: ["127.0.0.1:8080"] # 平文 TCP、HTTP/1.1
+  https: [] # TLS TCP、例 ["127.0.0.1:8443"]。HTTP/1.1 と HTTP/2
+  http3: [] # QUIC UDP、例 ["127.0.0.1:8443"]
+  socks5: ["127.0.0.1:1080"] # 平文 TCP、SOCKS5
+  socks5_tls: [] # TLS TCP、例 ["127.0.0.1:1081"]
+
+tls:
+  cert_file: "" # TLS 有効時は PEM の証明書チェーンを指定
+  key_file: "" # TLS 有効時は PEM の秘密鍵を指定
+
+limits:
+  max_connections: 20000 # 全体の受付接続数と、別に同時 HTTP 要求数の上限
+  per_ip_max_connections: 64 # 利用者単位の同時接続上限
+  per_ip_conn_rate: 20 # 利用者単位の毎秒の新規接続数
+  per_ip_conn_burst: 60 # 利用者単位で短時間に許容する新規接続数
+  per_ip_request_rate: 50 # 利用者単位の毎秒の要求数
+  per_ip_request_burst: 150 # 利用者単位で短時間に許容する要求数
+  per_ip_bandwidth: 2MB # 利用者単位の上り・下り合計バイト毎秒。0 は無制限
+  per_dest_max_connections: 128 # 宛先 IP 単位の同時外向き接続上限
+  per_dest_conn_rate: 50 # 宛先 IP 単位の毎秒の外向き接続・再利用要求上限
+  per_dest_conn_burst: 100 # 宛先 IP 単位で短時間に許容する外向き通信数
+  per_dest_bandwidth: 8MB # 宛先 IP 単位の集計バイト毎秒。0 は無制限
+  ipv6_prefix_len: 64 # 利用者側の IPv6 を同一とみなすプレフィックス長
+  header_timeout: 10s # HTTP ヘッダーや初期ハンドシェイクのタイムアウト
+  idle_timeout: 60s # HTTP 接続、要求などのアイドルタイムアウト
+  connect_timeout: 10s # 宛先の名前解決・接続に使うタイムアウト
+  tunnel_idle_timeout: 5m # トンネルの無通信タイムアウト
+  max_tunnel_duration: 6h # セッションの最大継続時間
+  max_header_bytes: 32768 # HTTP ヘッダーのサイズ上限（バイト）
+  max_concurrent_streams: 100 # HTTP/2・HTTP/3 の接続ごとのストリーム上限
+  quic_retry: true # QUIC Retry で通信元アドレスを検証する
+
+acl:
+  allowed_ports: [80, 443, 8080] # 通常の HTTP 転送に許可する宛先ポート
+  connect_ports: [443] # HTTP CONNECT に許可する宛先ポート
+  deny_private_destinations: true # プライベート・特殊用途 IP への転送を拒否
+  allow_client_cidrs: ["127.0.0.1/32", "::1/128"] # プロキシ利用元の許可範囲。空配列は全許可
+  deny_client_cidrs: [] # 明示的に拒否する利用元 IP/CIDR
+  deny_dest_cidrs: [] # 明示的に拒否する宛先 IP/CIDR
+  deny_domains: [] # 拒否する宛先ドメイン。サブドメインを含む
+  deny_domains_file: "" # 追加の拒否ドメインを1行ずつ記載したファイル
+
+socks5:
+  allowed_ports: [80, 443] # SOCKS5 CONNECT に許可する宛先ポート
+
+autoban:
+  enabled: true # 違反回数に基づく自動 BAN
+  violations: 100 # window 内で自動 BAN が発動する違反回数
+  window: 1m # 違反回数を数える期間
+  ban_duration: 1h # 自動 BAN の期間
+  state_file: bans.json # 自動・手動 BAN の保存先。空文字は再起動時にリセット
+  exempt_cidrs: [] # 自動 BAN と利用者単位の制限を免除する範囲
+
+log:
+  dir: logs # アクセスログと管理操作監査ログの保存先
+  retention_days: 180 # アクセスログの自動削除日数。0 は自動削除なし
+  hash_chain: true # 行ごとに SHA-256 ハッシュチェーンを付ける
+  strip_query: true # ログ記録時に URL のクエリ文字列を削る
+  log_user_agent: true # User-Agent の記録を有効にする
+  buffer_size: 65536 # 非同期書き込みキューの件数
+  level: info # 運用ログのレベル。debug / info / warn / error
+
+dashboard:
+  enabled: false # 管理画面を提供する
+  listen: "127.0.0.1:9090" # プロキシと独立した TCP リスナー
+  tls: false # true で tls.cert_file / tls.key_file を共用
+  username: admin # HTTP Basic 認証の管理者名
+  password_hash: "" # 有効化する前に kproxy hash-password の出力を単一引用符で設定
+  allowed_cidrs: ["127.0.0.1/32", "::1/128"] # 管理画面の接続元。空配列は全拒否

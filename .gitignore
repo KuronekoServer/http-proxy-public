@@ -1,0 +1,14 @@
+/dist/
+/kproxy
+/kproxy.exe
+/config.yaml
+/config.container.yaml
+/bans.json
+/bans.json.tmp
+/logs/
+/kproxy-state/
+*.test.exe
+*.test
+/coverage.out
+*.key
+*.pem

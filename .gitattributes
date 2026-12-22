@@ -1,0 +1,34 @@
+# Keep text line endings consistent across platforms.
+* text=auto eol=lf
+
+*.go eol=lf
+*.mod eol=lf
+*.sum eol=lf
+*.md eol=lf
+*.yaml eol=lf
+*.yml eol=lf
+*.json eol=lf
+*.html eol=lf
+*.css eol=lf
+*.js eol=lf
+*.sh eol=lf
+Makefile eol=lf
+Dockerfile eol=lf
+*.service eol=lf
+LICENSE eol=lf
+NOTICE eol=lf
+
+*.bat eol=crlf
+*.cmd eol=crlf
+*.ps1 eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.exe binary
