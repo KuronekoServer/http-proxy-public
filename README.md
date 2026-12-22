@@ -10,7 +10,7 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で v0.1.0 が公開されたら、Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb を選べます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.1.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 

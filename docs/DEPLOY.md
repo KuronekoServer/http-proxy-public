@@ -29,7 +29,7 @@ ip -br address
 
 ## 3. GitHub Release からインストール
 
-以下は `v0.1.0` が [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で公開された後の手順です。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
+以下の手順で [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から `v0.1.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
 
 `gh attestation verify` を備えた最新版の GitHub CLI を導入し、一般ユーザーで GitHub に認証します。ディストリビューションの `gh` が古い場合は公式 Linux インストール手順を使います。SHA-256 でダウンロード内容を照合し、ビルド証明で配布元リポジトリ、ワークフロー、タグを照合します。両方の検証に成功してからインストールします。[GitHub CLI の Linux インストール](https://github.com/cli/cli/blob/trunk/docs/install_linux.md#debian) · [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)
 

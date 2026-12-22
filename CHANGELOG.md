@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-## [0.1.0] - 公開予定
+## [0.1.0] - 2026-12-23
 
 ### Added
 
@@ -18,6 +18,8 @@
 
 - HTTP/1.1 CONNECT でクライアントが送信を終えた後も、上流からの最後の応答を受信できるようにしました。
 - 接続受付時に拒否された通信でも、送信元と受付側の IP・ポート、拒否理由がログに残るようにしました。
+- クライアント側で終了したトンネルのアクセスログに、正常終了は `OK`、途中切断は `CLIENT_CLOSED` と記録するようにしました。
+- SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
 [Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/KuronekoServer/http-proxy-public/releases/tag/v0.1.0
