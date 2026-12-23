@@ -39,7 +39,10 @@ jobs:
           dpkg-source -x kproxy_*.dsc source
           test -s source/vendor/modules.txt
           (cd source && dpkg-buildpackage -b -us -uc)
-          lintian --fail-on error kproxy_*_source.changes kproxy_*_amd64.changes
+          # Lintian in 24.04 predates Static-Built-Using and rejects static Go binaries.
+          options=()
+          if [[ ${{ matrix.runner }} == ubuntu-24.04 ]]; then options=(--suppress-tags statically-linked-binary); fi
+          lintian --fail-on error "${options[@]}" kproxy_*_source.changes kproxy_*_amd64.changes
       - name: Check installation and disabled service
         working-directory: dist/ppa
         run: |
