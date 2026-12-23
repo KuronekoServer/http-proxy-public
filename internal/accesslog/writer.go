@@ -35,6 +35,7 @@ type Options struct {
 	Dir           string
 	Location      *time.Location
 	HashChain     bool
+	Compress      bool
 	RetentionDays int
 	BufferSize    int
 }
@@ -42,20 +43,21 @@ type Options struct {
 // Logger is a single asynchronous writer. A full queue applies back-pressure.
 // On unrecoverable I/O errors Failed is closed and Close returns the first error.
 type Logger struct {
-	opt    Options
-	ch     chan *Record
-	done   chan struct{}
-	once   sync.Once
-	failed chan struct{}
-	err    error
-	digest hash.Hash
+	opt     Options
+	ch      chan *Record
+	workers sync.WaitGroup
+	cancel  context.CancelFunc
+	wake    chan struct{}
+	once    sync.Once
+	failed  chan struct{}
+	err     error
+	digest  hash.Hash
 
-	f      *os.File
-	bw     *bufio.Writer
-	day    string
-	prev   string
-	seq    uint64
-	lastGC time.Time
+	f    *os.File
+	bw   *bufio.Writer
+	day  string
+	prev string
+	seq  uint64
 }
 
 // Open creates the log directory and resumes the hash chain and sequence
@@ -70,11 +72,17 @@ func Open(opt Options) (*Logger, error) {
 	if err := os.MkdirAll(opt.Dir, 0o750); err != nil {
 		return nil, err
 	}
-	l := &Logger{opt: opt, ch: make(chan *Record, opt.BufferSize), done: make(chan struct{}), failed: make(chan struct{}), prev: genesis}
+	l := &Logger{opt: opt, ch: make(chan *Record, opt.BufferSize), failed: make(chan struct{}), prev: genesis}
 	if err := l.resume(); err != nil {
 		return nil, err
 	}
-	go l.loop()
+	if opt.Compress || opt.RetentionDays > 0 {
+		ctx, cancel := context.WithCancel(context.Background())
+		l.cancel = cancel
+		l.wake = make(chan struct{}, 1)
+		l.workers.Go(func() { l.maintenance(ctx) })
+	}
+	l.workers.Go(l.loop)
 	return l, nil
 }
 
@@ -92,8 +100,13 @@ func (l *Logger) Log(r *Record) {
 
 // Close flushes all queued records and closes the current file.
 func (l *Logger) Close() error {
-	l.once.Do(func() { close(l.ch) })
-	<-l.done
+	l.once.Do(func() {
+		if l.cancel != nil {
+			l.cancel()
+		}
+		close(l.ch)
+	})
+	l.workers.Wait()
 	return l.err
 }
 
@@ -109,7 +122,6 @@ func (l *Logger) fail(err error) {
 }
 
 func (l *Logger) loop() {
-	defer close(l.done)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
@@ -122,15 +134,11 @@ func (l *Logger) loop() {
 			if l.err == nil {
 				l.write(r)
 			}
-		case now := <-t.C:
+		case <-t.C:
 			if l.bw != nil {
 				if err := l.bw.Flush(); err != nil {
 					l.fail(err)
 				}
-			}
-			if l.opt.RetentionDays > 0 && now.Sub(l.lastGC) > time.Hour {
-				l.lastGC = now
-				l.removeExpired(now)
 			}
 		}
 	}
@@ -204,12 +212,27 @@ func (l *Logger) rotate(day string) error {
 			return err
 		}
 	}
-	f, err := os.OpenFile(l.path(day), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
+	flags := os.O_APPEND | os.O_RDWR
+	if day != l.day {
+		flags |= os.O_CREATE
+	}
+	// Never create a new raw file over a restored gzip-only day.
+	f, err := os.OpenFile(l.path(day), flags, 0o600)
 	if err != nil {
 		return err
 	}
 	l.digest = sha256.New()
 	if _, err := io.Copy(l.digest, f); err != nil {
+		f.Close()
+		return err
+	}
+	// A sealed file may have changed since resume, before the first record.
+	if want, err := readManifest(f.Name()); err == nil {
+		if hex.EncodeToString(l.digest.Sum(nil)) != want {
+			f.Close()
+			return fmt.Errorf("%s: %s", f.Name(), digestMismatch)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		f.Close()
 		return err
 	}
@@ -219,6 +242,12 @@ func (l *Logger) rotate(day string) error {
 	}
 	l.f, l.day = f, day
 	l.bw = bufio.NewWriterSize(io.MultiWriter(f, l.digest), 256<<10)
+	if l.opt.Compress {
+		select {
+		case l.wake <- struct{}{}:
+		default: // A scan is already pending.
+		}
+	}
 	return nil
 }
 
@@ -275,7 +304,7 @@ func writeString(f *os.File, s string) error {
 
 // resume reads the last complete line of the newest file.
 func (l *Logger) resume() error {
-	files, err := ListFiles(l.opt.Dir)
+	files, err := listFiles(l.opt.Dir, true)
 	if err != nil || len(files) == 0 {
 		return err
 	}
@@ -294,8 +323,40 @@ func (l *Logger) resume() error {
 }
 
 func (l *Logger) resumeFile(last string) error {
-	if problem := verifyManifest(context.Background(), last); problem != "" {
-		return fmt.Errorf("%s: %s", last, problem)
+	want, err := readManifest(last)
+	if strings.HasSuffix(last, ".gz") {
+		// An empty newest file can leave the chain ending in a gzip.
+		// Validate it while finding the last line in bounded memory.
+		if err != nil {
+			return err
+		}
+		f, err := openLog(last)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		h := sha256.New()
+		sc := logScanner(io.TeeReader(f, h))
+		var line []byte
+		for sc.Scan() {
+			if len(sc.Bytes()) > 0 {
+				line = append(line[:0], sc.Bytes()...)
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return err
+		}
+		if hex.EncodeToString(h.Sum(nil)) != want {
+			return fmt.Errorf("%s: %s", last, digestMismatch)
+		}
+		return l.resumeLines(last, line)
+	}
+	if err == nil {
+		if err := checkDigest(context.Background(), last, want); err != nil {
+			return fmt.Errorf("%s: %w", last, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	f, err := os.OpenFile(last, os.O_RDWR, 0)
 	if err != nil {
@@ -315,13 +376,17 @@ func (l *Logger) resumeFile(last string) error {
 	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
 		return err
 	}
-	if len(buf) > 0 && buf[len(buf)-1] != '\n' {
+	if last == l.path(l.day) && want == "" && len(buf) > 0 && buf[len(buf)-1] != '\n' {
 		// Crash in the middle of a line: terminate it so new records start cleanly.
 		// The verifier reports the broken line.
 		if _, err := f.WriteAt([]byte("\n"), st.Size()); err != nil {
 			return err
 		}
 	}
+	return l.resumeLines(last, buf)
+}
+
+func (l *Logger) resumeLines(last string, buf []byte) error {
 	lines := bytes.Split(bytes.TrimRight(buf, "\n"), []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
 		var r Record
@@ -345,25 +410,12 @@ func (l *Logger) resumeFile(last string) error {
 	return nil
 }
 
-func (l *Logger) removeExpired(now time.Time) {
-	files, err := ListFiles(l.opt.Dir)
-	if err != nil {
-		return
-	}
-	cutoff := now.In(l.opt.Location).AddDate(0, 0, -l.opt.RetentionDays).Format(dayLayout)
-	for _, f := range files {
-		day := DayOf(f)
-		if day != "" && day < cutoff && day != l.day {
-			if err := os.Remove(f); err == nil {
-				_ = os.Remove(f + ".sha256")
-				slog.Info("access log expired", "file", f)
-			}
-		}
-	}
+// ListFiles returns one file per day in date order, preferring raw JSONL.
+func ListFiles(dir string) ([]string, error) {
+	return listFiles(dir, false)
 }
 
-// ListFiles returns access log files sorted by date.
-func ListFiles(dir string) ([]string, error) {
+func listFiles(dir string, cleanup bool) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -371,20 +423,29 @@ func ListFiles(dir string) ([]string, error) {
 	// ReadDir sorts names and, unlike Glob, reports access errors.
 	var files []string
 	for _, e := range entries {
+		if cleanup && e.Type().IsRegular() && strings.HasPrefix(e.Name(), gzipTempPrefix) && strings.HasSuffix(e.Name(), ".gz") {
+			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+				slog.Error("access log temp cleanup failed", "err", err)
+			}
+			continue
+		}
 		if _, err := time.Parse(dayLayout, DayOf(e.Name())); err != nil {
 			continue
 		}
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+		if !e.Type().IsRegular() {
 			return nil, fmt.Errorf("invalid log file %s", e.Name())
 		}
-		files = append(files, filepath.Join(dir, e.Name()))
+		path := filepath.Join(dir, e.Name())
+		if len(files) == 0 || path != files[len(files)-1]+".gz" {
+			files = append(files, path)
+		}
 	}
 	return files, nil
 }
 
 // DayOf returns "YYYYMMDD" for a log file name, or "".
 func DayOf(path string) string {
-	b := filepath.Base(path)
+	b := strings.TrimSuffix(filepath.Base(path), ".gz")
 	if !strings.HasPrefix(b, filePrefix) || !strings.HasSuffix(b, fileSuffix) {
 		return ""
 	}

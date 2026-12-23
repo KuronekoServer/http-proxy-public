@@ -18,6 +18,21 @@ func TestExample(t *testing.T) {
 		t.Fatal(c)
 	}
 }
+
+func TestLogCompress(t *testing.T) {
+	if Default().Log.Compress {
+		t.Fatal("compression must be opt-in")
+	}
+	p := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(p, []byte("log: {compress: true}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil || !c.Log.Compress {
+		t.Fatal(c, err)
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	for _, yaml := range []string{"server: {visible_hostname: 'bad host'}", "limits: {per_ip_bandwidth: 900000000000GB}", "limits: {per_ip_conn_rate: .nan}", "limits: {max_concurrent_streams: 0}", "listen: {http: []}", "listen: {http3: [':8443']}", "acl: {allow_client_cidrs: ['::ffff:127.0.0.1/32']}", "log: {unknown: true}", "{}\n---\n{}"} {
 		p := filepath.Join(t.TempDir(), "bad.yaml")

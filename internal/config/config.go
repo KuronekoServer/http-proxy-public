@@ -179,6 +179,7 @@ type SOCKS5 struct {
 type Log struct {
 	Dir           string `yaml:"dir"`
 	RetentionDays int    `yaml:"retention_days"`
+	Compress      bool   `yaml:"compress"`
 	HashChain     bool   `yaml:"hash_chain"`
 	StripQuery    bool   `yaml:"strip_query"` // Squid: strip_query_terms
 	LogUserAgent  bool   `yaml:"log_user_agent"`

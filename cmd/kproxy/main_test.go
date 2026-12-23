@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
@@ -29,6 +30,18 @@ func TestLogsCLI(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// Rotate and compress, then query with compression disabled in config.
+	synctest.Test(t, func(t *testing.T) {
+		l, err := accesslog.Open(accesslog.Options{Dir: dir, HashChain: true, Compress: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Log(&accesslog.Record{EndTime: when.Add(24 * time.Hour)})
+		synctest.Wait()
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if err := run([]string{"logs", "verify", "--config", cfg}); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +55,10 @@ func TestLogsCLI(t *testing.T) {
 			t.Fatal(err, string(b))
 		}
 	}
-	files, _ := accesslog.ListFiles(dir)
+	files, err := accesslog.ListFiles(dir)
+	if err != nil || len(files) != 2 || filepath.Ext(files[0]) != ".gz" {
+		t.Fatal(files, err)
+	}
 	if err := os.Truncate(files[0], 0); err != nil {
 		t.Fatal(err)
 	}

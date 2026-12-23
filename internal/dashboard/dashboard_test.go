@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -176,14 +177,26 @@ func TestLogSearchExportAndVerify(t *testing.T) {
 	if err := log.Close(); err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(s.deps.LogDir, "access-20261222.jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		log, err := accesslog.Open(accesslog.Options{Dir: s.deps.LogDir, Location: s.deps.Location, HashChain: true, Compress: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		log.Log(&accesslog.Record{EndTime: at.AddDate(0, 0, 1)})
+		synctest.Wait()
+		if err := log.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	filter := `{"from":"2026-12-22T09:00:00.125","to":"2026-12-22T09:00:01","out_ip":"192.0.2.4","out_port":45001}`
 	w := dispatch(t, s, request("POST", "/api/logs/search", filter), http.StatusOK)
 	if !strings.Contains(w.Body.String(), `"conn_id":"hit"`) || strings.Contains(w.Body.String(), `"conn_id":"miss"`) {
 		t.Fatalf("search used unexpected records: %s", w.Body)
-	}
-	raw, err := os.ReadFile(filepath.Join(s.deps.LogDir, "access-20261222.jsonl"))
-	if err != nil {
-		t.Fatal(err)
 	}
 	for _, test := range []struct{ format, contentType, content string }{
 		{"csv", "text/csv; charset=utf-8", "当サーバ発信元ポート"},
@@ -200,8 +213,15 @@ func TestLogSearchExportAndVerify(t *testing.T) {
 		}
 	}
 	w = dispatch(t, s, request("POST", "/api/logs/verify", ""), http.StatusOK)
-	if !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"records":2`) {
+	if !strings.Contains(w.Body.String(), `"ok":true`) || !strings.Contains(w.Body.String(), `"records":3`) {
 		t.Fatalf("unexpected verify response: %s", w.Body)
+	}
+	if err := os.Truncate(path+".gz", 2); err != nil {
+		t.Fatal(err)
+	}
+	w = dispatch(t, s, request("POST", "/api/logs/verify", ""), http.StatusOK)
+	if !strings.Contains(w.Body.String(), `"ok":false`) || !strings.Contains(w.Body.String(), `"last_seq":3`) {
+		t.Fatalf("verification stopped at broken gzip: %s", w.Body)
 	}
 	checkAudit(t, s, "export", "export", "export")
 }

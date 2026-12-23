@@ -67,6 +67,7 @@ autoban:
 log:
   dir: logs # アクセスログと管理操作監査ログの保存先
   retention_days: 180 # アクセスログの自動削除日数。0 は自動削除なし
+  compress: false # 最新日を除く確定済みのアクセスログを gzip で圧縮する
   hash_chain: true # 行ごとに SHA-256 ハッシュチェーンを付ける
   strip_query: true # ログ記録時に URL のクエリ文字列を削る
   log_user_agent: true # User-Agent の記録を有効にする

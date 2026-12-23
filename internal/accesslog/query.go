@@ -178,14 +178,19 @@ func ScanContext(ctx context.Context, dir string, q Query, fn func(r *Record, ra
 	return ctx.Err()
 }
 
+func logScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 256<<10), 4<<20)
+	return sc
+}
+
 func scanFile(ctx context.Context, path string, c *compiled, fn func(*Record, []byte) bool) (stopped bool, err error) {
-	f, err := os.Open(path)
+	f, err := openLog(path)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(cancelableReader{ctx, f})
-	sc.Buffer(make([]byte, 256<<10), 4<<20)
+	sc := logScanner(cancelableReader{ctx, f})
 	for sc.Scan() {
 		line := sc.Bytes()
 		if c.prefilter != nil && !bytes.Contains(line, c.prefilter) {
@@ -428,26 +433,38 @@ func VerifyContext(ctx context.Context, dir string) (*VerifyResult, error) {
 		return nil, err
 	}
 	for _, path := range manifests {
-		if _, err := os.Stat(strings.TrimSuffix(path, ".sha256")); err != nil {
-			res.Problems = append(res.Problems, Problem{File: path, Message: "対応するログファイルがありません"})
+		raw := strings.TrimSuffix(path, ".sha256")
+		if _, err := os.Stat(raw); err != nil {
+			if _, err := os.Stat(raw + ".gz"); err != nil {
+				res.Problems = append(res.Problems, Problem{File: path, Message: "対応するログファイルがありません"})
+			}
 		}
 	}
 	prev := ""
 	var lastSeq uint64
 	for i, path := range files {
-		if _, err := os.Stat(path + ".sha256"); i < len(files)-1 && errors.Is(err, os.ErrNotExist) {
-			res.Problems = append(res.Problems, Problem{File: path, Message: "日次マニフェストがありません"})
-		}
 		res.Files++
-		if p := verifyManifest(ctx, path); p != "" {
-			res.Problems = append(res.Problems, Problem{File: path, Message: p})
+		problem := func(msg string) {
+			res.Problems = append(res.Problems, Problem{File: path, Message: msg})
 		}
-		f, err := os.Open(path)
+		want, err := readManifest(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if i < len(files)-1 || strings.HasSuffix(path, ".gz") {
+				problem("日次マニフェストがありません")
+			}
+		} else if err != nil {
+			problem(err.Error())
+		}
+		f, err := openLog(path)
 		if err != nil {
-			return nil, err
+			if _, ok := errors.AsType[*os.PathError](err); ok {
+				return nil, err
+			}
+			problem(err.Error())
+			continue
 		}
-		sc := bufio.NewScanner(cancelableReader{ctx, f})
-		sc.Buffer(make([]byte, 256<<10), 4<<20)
+		h := sha256.New()
+		sc := logScanner(io.TeeReader(cancelableReader{ctx, f}, h))
 		lineNo := 0
 		for sc.Scan() {
 			lineNo++
@@ -492,7 +509,12 @@ func VerifyContext(ctx context.Context, dir string) (*VerifyResult, error) {
 		}
 		f.Close()
 		if err := sc.Err(); err != nil {
-			return nil, err
+			if _, compressed := f.(*gzipLog); !compressed || ctx.Err() != nil {
+				return nil, err
+			}
+			problem("gzip の読み取りに失敗しました: " + err.Error())
+		} else if want != "" && hex.EncodeToString(h.Sum(nil)) != want {
+			problem(digestMismatch)
 		}
 	}
 	res.OK = len(res.Problems) == 0
@@ -525,29 +547,32 @@ func stripHash(line []byte) ([]byte, bool) {
 	return append(body, '}'), true
 }
 
-func verifyManifest(ctx context.Context, path string) string {
-	data, err := os.ReadFile(path + ".sha256")
+const digestMismatch = "ファイル全体の SHA-256 がマニフェストと一致しません (日次確定後に改変されています)"
+
+func readManifest(path string) (string, error) {
+	data, err := os.ReadFile(strings.TrimSuffix(path, ".gz") + ".sha256")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ""
-		}
-		return err.Error()
+		return "", err
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) == 0 {
-		return "マニフェストが空です"
+		return "", errors.New("マニフェストが空です")
 	}
-	f, err := os.Open(path)
+	return fields[0], nil
+}
+
+func checkDigest(ctx context.Context, path, want string) error {
+	f, err := openLog(path)
 	if err != nil {
-		return err.Error()
+		return err
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, cancelableReader{ctx, f}); err != nil {
-		return err.Error()
+		return err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != fields[0] {
-		return "ファイル全体の SHA-256 がマニフェストと一致しません (日次確定後に改変されています)"
+	if hex.EncodeToString(h.Sum(nil)) != want {
+		return errors.New(digestMismatch)
 	}
-	return ""
+	return nil
 }

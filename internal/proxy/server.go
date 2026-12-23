@@ -336,7 +336,10 @@ func (s *Server) maintain(ctx context.Context) {
 // Serve may be called once. Bind everything before accepting any clients.
 func (s *Server) Serve(ctx context.Context) (err error) {
 	l := s.cfg.Log
-	s.logs, err = accesslog.Open(accesslog.Options{Dir: l.Dir, Location: s.loc, BufferSize: l.BufferSize, HashChain: l.HashChain, RetentionDays: l.RetentionDays})
+	s.logs, err = accesslog.Open(accesslog.Options{
+		Dir: l.Dir, Location: s.loc, BufferSize: l.BufferSize, HashChain: l.HashChain,
+		RetentionDays: l.RetentionDays, Compress: l.Compress,
+	})
 	if err != nil {
 		return err
 	}
