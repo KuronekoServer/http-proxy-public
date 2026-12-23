@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .Status}}{{.Status}} | {{end}}{{.Name}}</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<main>
+{{if .Status}}
+<h1>{{.Status}}</h1>
+<p>{{.Message}}</p>
+<dl>
+<dt>{{if .English}}Error code{{else}}エラーコード{{end}}</dt><dd><code>{{.Code}}</code></dd>
+<dt>{{if .English}}Client IP{{else}}クライアント IP{{end}}</dt><dd><code>{{.Client}}</code></dd>
+<dt>{{if .English}}Contact{{else}}連絡先{{end}}</dt><dd><a href="{{.Contact}}">{{.AbuseContact}}</a></dd>
+</dl>
+{{template "legal-links" .}}
+{{else}}
+<header>
+<h1>{{.Name}}</h1>
+<p>{{.Description}}</p>
+</header>
+{{if .Listeners}}
+<section>
+<h2>{{if .English}}How to connect{{else}}接続方法{{end}}</h2>
+<dl>
+<dt>{{if .English}}Host{{else}}ホスト{{end}}</dt><dd><code>{{.VisibleHostname}}</code></dd>
+</dl>
+<table>
+<thead><tr>
+<th scope="col">{{if .English}}Type{{else}}種類{{end}}</th>
+<th scope="col" class="port">{{if .English}}Port{{else}}ポート{{end}}</th>
+<th scope="col">{{if .English}}Encrypted{{else}}暗号化{{end}}</th>
+</tr></thead>
+<tbody>
+{{range .Listeners}}<tr>
+<th scope="row">{{.Kind.In $.English}}</th>
+<td class="port">{{.Port}}</td>
+<td>{{if $.English}}{{if .Encrypted}}Yes{{else}}No{{end}}{{else}}{{if .Encrypted}}あり{{else}}なし{{end}}{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{if .RecommendEncryption}}<p>{{if .English}}Use an encrypted connection to the proxy if your client supports it.{{else}}お使いのクライアントが対応している場合は、プロキシへの接続が暗号化される方式を推奨します。{{end}}</p>{{end}}
+</section>
+{{end}}
+<section>
+<h2>{{if .English}}Rules in brief{{else}}利用上の注意{{end}}</h2>
+{{if .English}}
+<p>Abuse is prohibited. Connections are logged, including the date and time, your IP address, and the destination.{{if gt .RetentionDays 0}} Access logs are normally kept for {{.RetentionDays}} {{if eq .RetentionDays 1}}day{{else}}days{{end}}.{{end}}</p>
+{{else}}
+<p>不正利用を禁止します。接続の日時、接続元の IP アドレス、接続先などをアクセスログに記録しています。{{if gt .RetentionDays 0}}アクセスログは原則 {{.RetentionDays}} 日間保存します。{{end}}</p>
+{{end}}
+{{template "legal-links" .}}
+</section>
+<section>
+<h2>{{if .English}}Report abuse{{else}}不正利用の通報{{end}}</h2>
+{{if .OperatorName}}<dl>
+<dt>{{if .English}}Operator{{else}}運営者{{end}}</dt><dd>{{.OperatorName}}</dd>
+</dl>{{end}}
+<p><a href="{{.Contact}}">{{.AbuseContact}}</a></p>
+{{if .English}}
+<p>Include the date and time with time zone, the source IP address and port shown in your logs, and the destination.</p>
+{{else}}
+<p>日時（タイムゾーンを含む）、お手元のログに記録された送信元 IP アドレスとポート、および接続先をお知らせください。</p>
+{{end}}
+</section>
+{{end}}
+</main>
+{{if not .Status}}
+<footer>
+<p>{{.VisibleHostname}} · {{if .English}}Generated{{else}}生成日時{{end}} <time datetime="{{.When.Format `2006-01-02T15:04:05Z07:00`}}">{{.When.Format `2006-01-02 15:04:05 MST (-0700)`}}</time>{{if .Version}} · kproxy/{{.Version}}{{end}}</p>
+{{if .English}}<a href="?lang=ja" lang="ja" hreflang="ja">日本語</a>{{else}}<a href="?lang=en" lang="en" hreflang="en">English</a>{{end}}
+</footer>
+{{end}}
+</body>
+</html>
+{{define "legal-links" -}}
+{{$terms := or .TermsURL .PolicyURL -}}
+{{if or $terms .PrivacyURL}}<p>
+{{- if $terms}}<a href="{{$terms}}">{{if .English}}Terms of service{{else}}利用規約{{end}}</a>{{end -}}
+{{- if and $terms .PrivacyURL}}{{if .Status}} · {{else}}<br>{{end}}{{end -}}
+{{- if .PrivacyURL}}<a href="{{.PrivacyURL}}">{{if .English}}Privacy policy{{else}}プライバシーポリシー{{end}}</a>{{end -}}
+</p>{{end -}}
+{{end}}

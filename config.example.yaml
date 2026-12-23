@@ -1,9 +1,12 @@
 # この設定例はローカル接続専用です。公開前に運営情報と ACL を設定してください。
 server:
   visible_hostname: proxy.example.com # 案内・応答に表示する運営ホスト名
+  service_name: "" # 案内のサービス名。空文字で「公開プロキシ」または Public proxy
+  service_description: "" # 案内の説明文。空文字で既定の説明
   operator_name: Example # 案内ページに表示する運営者名
   abuse_contact: abuse@example.com # 不正利用の窓口メールアドレス
-  policy_url: https://example.com/policy # 利用方針の URL。空文字で省略
+  terms_url: https://example.com/terms # 利用規約の URL。空文字の場合は旧設定の policy_url を使用
+  privacy_url: https://example.com/privacy # プライバシーポリシーの URL。空文字で省略
   suppress_version: true # プロキシの案内・応答でバージョンを隠す
   via: true # HTTP 転送に Via を付ける
   forwarded_for: "on" # on: IP 追加、off: unknown 追加、delete: 削除、transparent: 維持

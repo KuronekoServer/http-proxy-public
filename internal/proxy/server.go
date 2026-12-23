@@ -52,6 +52,9 @@ type Server struct {
 	active    atomic.Int64
 	stopping  atomic.Bool
 	grace     time.Duration
+
+	// Initialized from bound addresses before any handlers run.
+	pageListeners []pageListener
 }
 
 func (s *Server) Dashboard() Dashboard {
@@ -358,6 +361,7 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 			eps = append(eps, ep)
 		}
 	}
+	s.pageListeners = listPageListeners(s.endpoints)
 	run, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.workers.Go(func() { s.guard.Run(run) })

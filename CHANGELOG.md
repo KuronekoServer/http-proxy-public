@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `server.service_name` と `server.service_description` で案内ページの表示内容を設定できるようにしました。
+- `server.terms_url` と `server.privacy_url` で利用規約とプライバシーポリシーのリンクを設定できます。案内ページではアクセスログの説明の直下に、エラーページでは連絡先の下に表示します。`server.terms_url` が空欄の場合は旧設定名の `server.policy_url` を使用します。
+
+### Changed
+
+- 案内ページに有効な接続方式、ログの取り扱い、不正利用の通報方法を表示します。案内とエラーのページを日本語・英語とライト・ダーク表示に対応させました。
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

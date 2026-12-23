@@ -114,9 +114,12 @@ sudoedit /etc/kproxy/config.yaml
 ```yaml
 server:
   visible_hostname: proxy.example.com
+  service_name: Example Proxy
+  service_description: このサーバーは公開プロキシです。
   operator_name: Example Operator
   abuse_contact: abuse@example.com
-  policy_url: https://example.com/proxy-policy
+  terms_url: https://example.com/terms
+  privacy_url: https://example.com/privacy
   suppress_version: true
   via: true
   forwarded_for: "delete"
@@ -196,7 +199,8 @@ dashboard:
   allowed_cidrs: ["127.0.0.1/32"]
 ```
 
-- **運営情報とヘッダー**。案内に運営名、通報先、方針 URL を表示します。`suppress_version` は案内・応答から製品バージョンを隠します。通常の HTTP 転送では `via: true` が要求と応答にプロキシ名を付加し、経路の特定やループの診断に役立ちます。`forwarded_for: "delete"` は利用者 IP と持ち込まれた X-Forwarded-For の転送を抑えます。宛先で利用元を把握する必要がある場合、`"on"` は受信した一覧に接続元 IP を追加します。`"off"` は末尾に `unknown` を追加し、`"transparent"` は受信値を維持します。後者2つも受信済みの値を渡すため、公開前に開示方針を確認します。いずれもプロキシ内のアクセスログは実際のソケットから利用元を取得します。CONNECT トンネル内部へのヘッダー追加は行いません。
+- **案内ページ**。`service_name` と `service_description` に、制御文字を含まない UTF-8 テキストをそれぞれ100文字、500文字以内で設定します。空欄の場合はページの表示言語に応じた既定の名前と説明を表示します。`operator_name` と `abuse_contact` を通報先として掲載します。`terms_url` と `privacy_url` で設定した利用規約とプライバシーポリシーのリンクは、案内ページのアクセスログの説明の直下とエラーページに表示します。`terms_url` が空欄の場合は旧設定名の `policy_url` を使用します。3つの URL 設定には、ホスト名を含みユーザー情報を含まない HTTP(S) URL を指定します。案内ページにはループバック以外の有効な接続方式とポート、`log.retention_days` が正の場合はログの保存日数を表示します。表示言語は `Accept-Language` で選び、既定は日本語です。案内ページのリンクから日英を切り替えられます。
+- **バージョン表示とヘッダー**。`suppress_version` は案内・応答から製品バージョンを隠します。通常の HTTP 転送では `via: true` が要求と応答にプロキシ名を付加し、経路の特定やループの診断に役立ちます。`forwarded_for: "delete"` は利用者 IP と持ち込まれた X-Forwarded-For の転送を抑えます。宛先で利用元を把握する必要がある場合、`"on"` は受信した一覧に接続元 IP を追加します。`"off"` は末尾に `unknown` を追加し、`"transparent"` は受信値を維持します。後者2つも受信済みの値を渡すため、公開前に開示方針を確認します。いずれもプロキシ内のアクセスログは実際のソケットから利用元を取得します。CONNECT トンネル内部へのヘッダー追加は行いません。
 - **公開ポート**。`https` は TLS 上の HTTP/1.1・HTTP/2、`http3` は QUIC 上の HTTP/3 です。同じ番号でも TCP と UDP を別々に開けます。互換性のために平文 HTTP が必要なら `http: [":8080"]`、平文 SOCKS5 が必要なら `socks5: [":1080"]` を追加します。平文ではプロキシまでの接続先情報などが経路上から読めます。SOCKS5 を TLS で保護できる端末には `socks5_tls: [":1081"]` を使えます。SOCKS5 は認証なしの TCP CONNECT のみです。HTTP/3 の CONNECT-UDP も未対応です。HTTP/3 を使わない場合は `http3: []` にし、UDP も閉じます。既定の HTTP 待受を残さないため `http: []` は明示します。
 - **負荷上限**。この例の値は小規模公開の初期値です。全体の受付接続数と同時 HTTP 要求数にそれぞれ上限を置きます。利用者ごとの同時数、秒間接続・要求、バースト、上下合計帯域を制限し、共用 NAT の誤制限を監視します。宛先の同時数、レート、帯域も絞り、複数利用者から同じ宛先への集中を抑えます。HTTP の再利用要求も宛先レートに算入されます。利用者の IPv6 は `ipv6_prefix_len`、宛先の IPv6 は固定の /64 で集計します。`MB` は 1024 の累乗のバイト単位です。短いヘッダー・接続タイムアウトと、無通信・総継続時間・ストリーム数の上限により、低速接続や長時間の占有を抑えます。QUIC Retry は送信元アドレスを検証します。
 - **ACL**。通常の HTTP 転送、HTTP CONNECT、SOCKS5 はそれぞれの許可ポートを使います。CONNECT は 443 に限定し、SMTP などを許可リストに入れません。ポート制限はトンネル内のプロトコルまで識別しません。`deny_private_destinations` はローカル・プライベート・特殊用途宛先を防ぎます。社内で使う公開アドレスなどは `deny_dest_cidrs` に、悪用が確認された接続元は `deny_client_cidrs` に追加します。`deny_domains` はサブドメインにも適用され、追加ファイルを使う場合は `deny_domains_file: /etc/kproxy/deny-domains.txt` のように絶対パスを指定し、1行1ドメインで管理します。宛先 IP の直接指定にも対処が必要な場合は IP の拒否リストと併用します。

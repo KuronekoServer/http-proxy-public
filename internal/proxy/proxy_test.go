@@ -190,7 +190,7 @@ func TestPolicy(t *testing.T) {
 		fmt.Fprint(c, req+"\r\n\r\n")
 		r := readResponse(t, b, 403)
 		page := body(t, r)
-		if r.Header.Get("Proxy-Status") == "" || r.Header.Get("Server") != "" || !strings.Contains(page, "mailto:abuse@example.com") || !strings.Contains(page, "Generated") || strings.Contains(page, "kproxy/") {
+		if r.Header.Get("Proxy-Status") == "" || r.Header.Get("Server") != "" || !strings.Contains(page, "mailto:abuse@example.com") || !strings.Contains(page, "クライアント IP") || strings.Contains(page, "kproxy/") {
 			t.Error(page, r.Header)
 		}
 		if r.Close {

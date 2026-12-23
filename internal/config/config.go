@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -92,12 +94,16 @@ type Config struct {
 // Server holds identity settings, modelled on Squid's visible_hostname,
 // cache_mgr, httpd_suppress_version_string, via and forwarded_for.
 type Server struct {
-	VisibleHostname string `yaml:"visible_hostname"` // Squid: visible_hostname
-	AbuseContact    string `yaml:"abuse_contact"`    // Squid: cache_mgr
-	OperatorName    string `yaml:"operator_name"`
-	PolicyURL       string `yaml:"policy_url"`
-	SuppressVersion bool   `yaml:"suppress_version"` // Squid: httpd_suppress_version_string
-	Via             bool   `yaml:"via"`              // Squid: via
+	VisibleHostname    string `yaml:"visible_hostname"` // Squid: visible_hostname
+	AbuseContact       string `yaml:"abuse_contact"`    // Squid: cache_mgr
+	OperatorName       string `yaml:"operator_name"`
+	ServiceName        string `yaml:"service_name"`
+	ServiceDescription string `yaml:"service_description"`
+	TermsURL           string `yaml:"terms_url"`
+	PrivacyURL         string `yaml:"privacy_url"`
+	PolicyURL          string `yaml:"policy_url"`       // Legacy fallback for terms_url.
+	SuppressVersion    bool   `yaml:"suppress_version"` // Squid: httpd_suppress_version_string
+	Via                bool   `yaml:"via"`              // Squid: via
 	// ForwardedFor: on | off | delete | transparent (Squid: forwarded_for)
 	ForwardedFor string `yaml:"forwarded_for"`
 	Timezone     string `yaml:"timezone"`
@@ -291,9 +297,28 @@ func (c *Config) Validate() error {
 	if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$`).MatchString(c.Server.VisibleHostname) {
 		add("server.visible_hostname: expected hostname")
 	}
-	if raw := c.Server.PolicyURL; raw != "" {
-		if u, err := url.Parse(raw); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
-			add("server.policy_url: expected an HTTP(S) URL")
+	for _, field := range []struct{ name, value string }{
+		{"terms_url", c.Server.TermsURL},
+		{"privacy_url", c.Server.PrivacyURL},
+		{"policy_url", c.Server.PolicyURL},
+	} {
+		if field.value == "" {
+			continue
+		}
+		u, err := url.Parse(field.value)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+			add("server.%s: expected an HTTP(S) URL", field.name)
+		}
+	}
+	for _, field := range []struct {
+		name, value string
+		maxRunes    int
+	}{
+		{"service_name", c.Server.ServiceName, 100},
+		{"service_description", c.Server.ServiceDescription, 500},
+	} {
+		if !utf8.ValidString(field.value) || strings.ContainsFunc(field.value, unicode.IsControl) || utf8.RuneCountInString(field.value) > field.maxRunes {
+			add("server.%s: expected valid UTF-8 with at most %d characters and no control characters", field.name, field.maxRunes)
 		}
 	}
 	switch c.Server.ForwardedFor {

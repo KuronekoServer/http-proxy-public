@@ -4,51 +4,199 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	_ "embed"
+	"encoding/base64"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/KuronekoServer/http-proxy-public/internal/config"
 	"github.com/KuronekoServer/http-proxy-public/internal/guard"
 	"github.com/KuronekoServer/http-proxy-public/internal/version"
 )
 
-var page = template.Must(template.New("page").Parse(`<!doctype html>
-<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<title>{{.Title}} | {{.Host}}</title>
-<main><h1>{{.Title}}</h1>
-{{if .Code}}<p>{{.Message}} / <span lang="en">{{.English}}</span></p>
-<p>エラーコード / Error code <code>{{.Code}}</code></p>
-<p>クライアント IP / Client IP <code>{{.Client}}</code></p>
-{{else}}<p>このサーバーは公開プロキシです。不正利用を禁止しています。</p>{{end}}
-{{if .Operator}}<p>運営者 / Operator {{.Operator}}</p>{{end}}
-<p>不正利用の連絡先 / Report abuse <a href="mailto:{{.Contact}}">{{.Contact}}</a></p>
-{{if .Policy}}<p><a href="{{.Policy}}">利用方針 / Policy</a></p>{{end}}
-<footer>Generated {{.When}} by {{.Host}}{{if .Version}} (kproxy/{{.Version}}){{end}}</footer></main></html>`))
+//go:embed page.html
+var pageHTML string
 
-func (x *session) render(w http.ResponseWriter, code int, reason guard.Reason, msg string) {
+//go:embed page.css
+var pageCSS string
+
+var (
+	page = template.Must(template.New("page").Parse(pageHTML))
+	// HTML normalizes line endings before the browser hashes inline CSS.
+	pageStyle = strings.ReplaceAll(strings.ReplaceAll(pageCSS, "\r\n", "\n"), "\r", "\n")
+	pageCSP   = func() string {
+		hash := sha256.Sum256([]byte(pageStyle))
+		return "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(hash[:]) +
+			"'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	}()
+)
+
+type pageText struct{ ja, en string }
+
+func (t pageText) In(english bool) string {
+	if english {
+		return t.en
+	}
+	return t.ja
+}
+
+type pageListener struct {
+	Kind      pageText
+	Port      string
+	Encrypted bool
+}
+
+func listPageListeners(endpoints map[string][]string) []pageListener {
+	var listeners []pageListener
+	for _, kind := range []struct {
+		key       string
+		label     pageText
+		encrypted bool
+	}{
+		{"https", pageText{"HTTPS プロキシ", "HTTPS proxy"}, true},
+		{"http3", pageText{"HTTP/3 プロキシ", "HTTP/3 proxy"}, true},
+		{"socks5_tls", pageText{"SOCKS5（TLS）", "SOCKS5 over TLS"}, true},
+		{"http", pageText{"HTTP プロキシ", "HTTP proxy"}, false},
+		{"socks5", pageText{"SOCKS5", "SOCKS5"}, false},
+	} {
+		seen := make(map[string]bool)
+		for _, address := range endpoints[kind.key] {
+			host, port, err := net.SplitHostPort(address)
+			if err != nil || seen[port] {
+				continue
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil || ip.Unmap().IsLoopback() {
+				continue
+			}
+			listeners = append(listeners, pageListener{kind.label, port, kind.encrypted})
+			seen[port] = true
+		}
+	}
+	return listeners
+}
+
+var languageRange = regexp.MustCompile(`(?i)^([a-z]{1,8}(?:-[a-z0-9]{1,8})*|\*)(?:[ \t]*;[ \t]*q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?$`)
+
+func preferredPageLanguage(headers []string) string {
+	type preference struct {
+		weight float64
+		order  int
+	}
+	prefs := make(map[string]preference, 3)
+	for i, entry := range strings.Split(strings.Join(headers, ","), ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		match := languageRange.FindStringSubmatch(entry)
+		if match == nil {
+			return "ja"
+		}
+		lang, _, _ := strings.Cut(strings.ToLower(match[1]), "-")
+		if lang != "ja" && lang != "en" && lang != "*" {
+			continue
+		}
+		weight := 1.0
+		if match[2] != "" {
+			weight, _ = strconv.ParseFloat(match[2], 64) // validated by languageRange
+		}
+		if prev, ok := prefs[lang]; !ok || weight > prev.weight {
+			prefs[lang] = preference{weight, i}
+		}
+	}
+	ja, ok := prefs["ja"]
+	if !ok {
+		ja = prefs["*"]
+	}
+	en, ok := prefs["en"]
+	if !ok {
+		en = prefs["*"]
+	}
+	if en.weight > ja.weight || (en.weight == ja.weight && en.weight > 0 && en.order < ja.order) {
+		return "en"
+	}
+	return "ja"
+}
+
+var statusJapanese = map[int]string{
+	400: "リクエストが不正です",
+	403: "アクセス拒否",
+	429: "リクエスト数の上限超過",
+	502: "中継エラー",
+	503: "サービス利用不可",
+	504: "中継のタイムアウト",
+}
+
+type pageData struct {
+	config.Server
+	Style                            template.CSS
+	Lang, Name, Description          string
+	Status, Message, Client, Contact string
+	Code                             guard.Reason
+	English, RecommendEncryption     bool
+	Listeners                        []pageListener
+	RetentionDays                    int
+	When                             time.Time
+	Version                          string
+}
+
+func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reason guard.Reason, msg pageText) {
 	s := x.server
 	cfg := s.cfg.Server
-	v := ""
-	if !cfg.SuppressVersion {
-		v = version.Version
+	lang := ""
+	if code == http.StatusOK {
+		lang = r.URL.Query().Get("lang")
+	}
+	if lang != "en" && lang != "ja" {
+		lang = preferredPageLanguage(r.Header.Values("Accept-Language"))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", pageCSP)
+	w.Header().Add("Vary", "Accept-Language")
+	w.Header().Set("Content-Language", lang)
 	x.record.Status = code
 	w.WriteHeader(code)
-	title := "公開プロキシ"
-	if code >= 400 {
-		title = fmt.Sprintf("%d %s", code, http.StatusText(code))
+	if r.Method == http.MethodHead {
+		return
 	}
-	_ = page.Execute(w, map[string]any{"Title": title, "Code": reason, "Message": msg, "English": http.StatusText(code),
-		"Host": cfg.VisibleHostname, "Client": x.record.ClientIP, "Contact": cfg.AbuseContact, "Policy": cfg.PolicyURL,
-		"Operator": cfg.OperatorName, "Version": v, "When": time.Now().In(s.loc).Format("2006-01-02 15:04:05 MST (-0700)")})
+	data := pageData{Server: cfg, Style: template.CSS(pageStyle), Lang: lang, English: lang == "en",
+		Name: cfg.ServiceName, Contact: "mailto:" + url.PathEscape(cfg.AbuseContact)}
+	if data.Name == "" {
+		data.Name = (pageText{"公開プロキシ", "Public proxy"}).In(data.English)
+	}
+	if code == http.StatusOK {
+		data.Description = cfg.ServiceDescription
+		if data.Description == "" {
+			data.Description = (pageText{"このサーバーは公開プロキシです。不正利用を禁止しています。", "This server is a public proxy. Abuse is prohibited."}).In(data.English)
+		}
+		data.Listeners = s.pageListeners
+		if n := len(data.Listeners); n > 0 {
+			data.RecommendEncryption = data.Listeners[0].Encrypted && !data.Listeners[n-1].Encrypted
+		}
+		data.RetentionDays = s.cfg.Log.RetentionDays
+		data.When = time.Now().In(s.loc)
+		if !cfg.SuppressVersion {
+			data.Version = version.Version
+		}
+	} else {
+		data.Status = fmt.Sprintf("%d %s", code, (pageText{statusJapanese[code], http.StatusText(code)}).In(data.English))
+		data.Message, data.Code, data.Client = msg.In(data.English), reason, x.record.ClientIP
+	}
+	_ = page.Execute(w, data)
 }
 
 func (x *session) info(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "GET" && r.Method != "HEAD" {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		x.reject(w, r, guard.MethodDenied, nil)
 		return
 	}
@@ -60,32 +208,33 @@ func (x *session) info(w http.ResponseWriter, r *http.Request) {
 	case "/.well-known/security.txt":
 		fmt.Fprintf(w, "Contact: mailto:%s\r\nExpires: %s\r\n", x.server.cfg.Server.AbuseContact, time.Now().UTC().AddDate(0, 6, 0).Format(time.RFC3339))
 	default:
-		x.render(w, 200, guard.OK, "")
+		x.render(w, r, http.StatusOK, guard.OK, pageText{})
 	}
 }
 
 func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Reason, err error) {
 	x.failure(reason, err)
-	status, kind, msg := 403, "http_request_denied", "アクセスが拒否されました。"
+	status, kind := 403, "http_request_denied"
+	msg := pageText{"アクセスが拒否されました。", "Access was denied."}
 	switch reason {
 	case guard.BadRequest:
-		status, kind, msg = 400, "http_request_error", "リクエストの形式が正しくありません。"
+		status, kind, msg = 400, "http_request_error", pageText{"リクエストの形式が正しくありません。", "The request format is invalid."}
 	case guard.DestIPDenied:
 		kind = "destination_ip_prohibited"
 	case guard.SelfDenied:
-		kind, msg = "proxy_loop_detected", "プロキシへの再接続を拒否しました。"
+		kind, msg = "proxy_loop_detected", pageText{"プロキシへの再接続を拒否しました。", "A connection back to this proxy was refused."}
 	case guard.ReqRateLimited:
-		status, msg = 429, "リクエスト数が上限に達しました。"
+		status, msg = 429, pageText{"リクエスト数が上限に達しました。", "The request limit was reached."}
 	case guard.ServerFull, guard.DestBusy, guard.DestRateLimited:
-		status, kind, msg = 503, "connection_limit_reached", "接続先への通信を制限しています。"
+		status, kind, msg = 503, "connection_limit_reached", pageText{"接続先への通信を制限しています。", "Connections to the destination are being limited."}
 	case guard.DNSFailure:
-		status, kind, msg = 502, "dns_error", "接続先の名前を解決できません。"
+		status, kind, msg = 502, "dns_error", pageText{"接続先の名前を解決できません。", "The destination name could not be resolved."}
 	case guard.ConnectFailed:
-		status, kind, msg = 502, "destination_unavailable", "接続先に接続できません。"
+		status, kind, msg = 502, "destination_unavailable", pageText{"接続先に接続できません。", "The proxy could not connect to the destination."}
 	case guard.ConnectTimeout:
-		status, kind, msg = 504, "connection_timeout", "接続がタイムアウトしました。"
+		status, kind, msg = 504, "connection_timeout", pageText{"接続がタイムアウトしました。", "The connection timed out."}
 	case guard.UpstreamError:
-		status, kind, msg = 502, "http_protocol_error", "接続先との通信に失敗しました。"
+		status, kind, msg = 502, "http_protocol_error", pageText{"接続先との通信に失敗しました。", "Communication with the destination failed."}
 	}
 	drop := reason == guard.Banned || reason == guard.ReqRateLimited || x.server.guard.IsBanned(x.ci.client.Addr())
 	if r.ProtoMajor == 1 && (drop || r.ContentLength != 0) {
@@ -93,7 +242,7 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 		r.Close = true
 	}
 	w.Header().Set("Proxy-Status", fmt.Sprintf("%q; error=%s; details=%q", x.server.cfg.Server.VisibleHostname, kind, reason))
-	x.render(w, status, reason, msg)
+	x.render(w, r, status, reason, msg)
 	if drop && r.ProtoMajor >= 2 && x.ci.closing.CompareAndSwap(false, true) {
 		// Allow the final stream response to leave before closing the transport.
 		time.AfterFunc(150*time.Millisecond, x.ci.close)
