@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   deb:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -22,7 +26,7 @@ jobs:
           sudo add-apt-repository -y ppa:longsleep/golang-backports
           sudo apt-get update
           apt-cache policy golang-1.27-go
-          sudo apt-get install -y build-essential debhelper golang-1.27-go lintian man-db python3-yaml tzdata
+          sudo apt-get install -y build-essential debhelper golang-1.27-go lintian man-db nftables python3-yaml tzdata
           /usr/lib/go-1.27/bin/go version
       - name: Build unsigned source package
         run: |
@@ -64,6 +68,108 @@ jobs:
           assert config['log']['dir'] == '/var/log/kproxy'
           assert config['autoban']['state_file'] == '/var/lib/kproxy/bans.json'
           PY
+      - name: Check the documented nftables ruleset
+        run: |
+          awk '
+            /^```nft$/ { blocks++; in_nft = 1; next }
+            in_nft && /^```$/ { in_nft = 0; next }
+            in_nft { lines++; print }
+            END { if (blocks != 1 || in_nft || !lines) exit 1 }
+          ' docs/DEPLOY.md | sudo nft -c -f -
+      - name: Exercise the installed service under systemd hardening
+        run: |
+          unit=kproxy.service
+          config=/etc/kproxy/config.yaml
+          since="@$(date +%s)"
+          work=$(sudo mktemp -d /etc/kproxy/.ci.XXXXXX)
+          cleanup() {
+            local status=$?
+            if ! sudo systemctl stop "$unit"; then
+              status=1
+            elif sudo test -f "$work/original.yaml"; then
+              sudo find /var/log/kproxy /var/lib/kproxy -mindepth 1 -delete || status=1
+              sudo mv -f "$work/original.yaml" "$config" || status=1
+            fi
+            if ! sudo test -f "$work/original.yaml"; then
+              sudo rm -rf -- "$work" || status=1
+            fi
+            if (( status != 0 )); then
+              sudo journalctl -b -u "$unit" --since "$since" --no-pager || true
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          existing_state=$(sudo find /var/log/kproxy /var/lib/kproxy -mindepth 1 -print -quit)
+          test -z "$existing_state"
+          sudo cp -a "$config" "$work/original.yaml"
+          sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+            -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$work/key.pem" -out "$work/cert.pem"
+          sudo chown root:kproxy "$work" "$work/cert.pem" "$work/key.pem"
+          sudo chmod 0750 "$work"
+          sudo chmod 0640 "$work/cert.pem" "$work/key.pem"
+          sudo tee "$work/config.yaml" >/dev/null <<EOF
+          server:
+            service_name: kproxy package smoke test
+          listen:
+            http: ['127.0.0.1:28080']
+            https: ['127.0.0.1:28443']
+            http3: ['127.0.0.1:28443']
+          tls:
+            cert_file: $work/cert.pem
+            key_file: $work/key.pem
+          acl:
+            allow_client_cidrs: ['127.0.0.1/32']
+          dashboard:
+            enabled: false
+          autoban:
+            state_file: /var/lib/kproxy/bans.json
+          log:
+            dir: /var/log/kproxy
+            hash_chain: true
+          EOF
+          sudo install -o root -g kproxy -m 0640 "$work/config.yaml" "$config"
+
+          wait_active() {
+            for attempt in {1..20}; do
+              if systemctl is-active --quiet "$unit"; then return; fi
+              sleep 1
+            done
+            systemctl is-active "$unit"
+          }
+          curl_opts=(--noproxy '*' --fail --silent --show-error --connect-timeout 2 --max-time 5
+                     --retry 5 --retry-connrefused --retry-max-time 15)
+          sudo systemctl start "$unit"
+          wait_active
+          pid=$(systemctl show -p MainPID --value "$unit")
+          http_page=$(curl -q "${curl_opts[@]}" http://127.0.0.1:28080/)
+          https_page=$(sudo -u kproxy curl -q "${curl_opts[@]}" --cacert "$work/cert.pem" https://127.0.0.1:28443/)
+          [[ $http_page == *'kproxy package smoke test'* && $https_page == *'kproxy package smoke test'* ]]
+          sudo ss -H -lunp 'sport = :28443' | grep -E "127\.0\.0\.1:28443 .*pid=$pid,"
+          sudo grep -E '^Max open files[[:space:]]+1048576[[:space:]]+1048576[[:space:]]' "/proc/$pid/limits"
+          curl -q "${curl_opts[@]}" http://127.0.0.1:28080/robots.txt | grep -Fx 'Disallow: /'
+
+          sudo systemctl restart "$unit"
+          wait_active
+          test "$(systemctl show -p MainPID --value "$unit")" != "$pid"
+          http_page=$(curl -q "${curl_opts[@]}" http://127.0.0.1:28080/)
+          [[ $http_page == *'kproxy package smoke test'* ]]
+          sudo systemd-analyze security kproxy --no-pager
+          sudo systemctl stop "$unit"
+          test "$(systemctl show -p Result --value "$unit")" = success
+          test "$(systemctl is-active "$unit")" = inactive
+          test "$(systemctl is-enabled "$unit")" = disabled
+          manifest=$(sudo -u kproxy find /var/log/kproxy -maxdepth 1 -name 'access-*.jsonl.sha256' -size +0c -print -quit)
+          test -n "$manifest"
+          sudo -u kproxy kproxy logs verify -config "$config"
+          sudo -u kproxy kproxy logs export -config "$config" --format jsonl --client-ip 127.0.0.1 \
+            | grep -F '"url":"/robots.txt"'
+
+          sudo journalctl --sync
+          journal=$(sudo journalctl -b -u "$unit" --since "$since" --no-pager -o cat)
+          if grep -Eiq 'seccomp|SIGSYS|status=31/SYS|permission denied|operation not permitted|access denied|read-only file system|\b(EPERM|EACCES)\b' <<< "$journal"; then
+            exit 1
+          fi
       - name: Check stopped and running reinstalls, removal and purge
         working-directory: dist/ppa
         run: |

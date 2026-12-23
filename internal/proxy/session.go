@@ -30,10 +30,11 @@ type session struct {
 
 func (s *Server) begin(parent context.Context, ci *connection, proto, method, target string, tunnel bool) *session {
 	now := time.Now()
+	proto = strings.Clone(proto) // net/http may slice the entire request line.
 	rec := &accesslog.Record{StartTime: now, ConnID: ci.id, Listener: ci.name, Proto: proto, Method: method,
 		ClientIP: ci.client.Addr().String(), ClientPort: int(ci.client.Port()), LocalIP: ci.local.Addr().String(), LocalPort: int(ci.local.Port()),
-		URL: target, Result: string(guard.Success)}
-	a := &stats.Session{ConnID: ci.id, Listener: ci.name, Proto: proto, Client: ci.client.String(), Target: target, Start: now, Tunnel: tunnel}
+		URL: accesslog.BoundTarget(target), Result: string(guard.Success)}
+	a := &stats.Session{ConnID: ci.id, Listener: ci.name, Proto: proto, Client: ci.client.String(), Target: rec.URL, Start: now, Tunnel: tunnel}
 	ctx, cancel := context.WithCancel(parent)
 	x := &session{s, ci, ctx, cancel, a, rec, s.guard.Bandwidth(ci.client.Addr())}
 	s.stats.Requests.Add(1)
@@ -46,7 +47,7 @@ func (s *Server) begin(parent context.Context, ci *connection, proto, method, ta
 
 func (x *session) target(host string, port int) {
 	x.record.DestHost, x.record.DestPort = host, port
-	if ip, err := netip.ParseAddr(host); err == nil {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
 		x.record.DestIP = ip.Unmap().String()
 	}
 }
@@ -84,7 +85,15 @@ func (x *session) finish() {
 	}
 	x.record.EndTime = time.Now()
 	x.record.BytesUp, x.record.BytesDown = x.active.Up.Load(), x.active.Down.Load()
-	x.server.logs.Log(x.record)
+	x.server.logRecord(x.ci.client.Addr(), x.record)
+}
+
+func (s *Server) logRecord(client netip.Addr, r *accesslog.Record) {
+	end := r.EndTime
+	size := s.logs.Log(r)
+	if client.IsValid() {
+		s.guard.LogBytes(client, end, size)
+	}
 }
 
 // Ensure callbacks never touch a ResponseWriter after ServeHTTP returns.
@@ -156,8 +165,9 @@ func (x *session) relay(in io.Reader, out io.Writer, abortClient func(), backend
 	stop := onCancel(x.ctx, cancelRelay)
 
 	pump := func(src io.Reader, dst meteredWriter, readSide, writeSide guard.Reason) {
-		buf := buffers{}.Get()
-		defer buffers{}.Put(buf)
+		// Idle tunnels need only a small first read in each direction.
+		const initial = 1024
+		buf := make([]byte, initial)
 		for {
 			n, err := src.Read(buf)
 			if x.ctx.Err() != nil {
@@ -187,6 +197,10 @@ func (x *session) relay(in io.Reader, out io.Writer, abortClient func(), backend
 					closeBoth()
 				}
 				return
+			}
+			if n == initial && len(buf) == initial {
+				buf = buffers{}.Get()
+				defer buffers{}.Put(buf)
 			}
 		}
 	}

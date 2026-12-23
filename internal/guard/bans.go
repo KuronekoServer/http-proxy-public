@@ -4,18 +4,20 @@
 package guard
 
 import (
+	"container/heap"
+	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 )
+
+const maxAutoBans = 10000
 
 // Ban is one banned client prefix.
 type Ban struct {
@@ -26,110 +28,162 @@ type Ban struct {
 	Expires time.Time    `json:"expires,omitempty"` // zero = permanent
 }
 
+type banEntry struct {
+	Ban
+	index int
+}
+
+type autoHeap []*banEntry
+
+func (h autoHeap) Len() int { return len(h) }
+func (h autoHeap) Less(i, j int) bool {
+	a, b := h[i], h[j]
+	if a.Expires.Equal(b.Expires) {
+		return a.Created.Before(b.Created)
+	}
+	return b.Expires.IsZero() || !a.Expires.IsZero() && a.Expires.Before(b.Expires)
+}
+func (h autoHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *autoHeap) Push(v any) {
+	x := v.(*banEntry)
+	x.index = len(*h)
+	*h = append(*h, x)
+}
+func (h *autoHeap) Pop() any {
+	n := len(*h) - 1
+	x := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return x
+}
+
 type banList struct {
-	mu   sync.RWMutex
-	m    map[netip.Prefix]Ban
-	set  atomic.Pointer[PrefixSet] // rebuilt on change; lock-free lookups on the accept path
-	path string
+	mu      sync.RWMutex
+	m       map[netip.Prefix]*banEntry
+	lengths map[int]int
+	auto    autoHeap
+	dirty   bool
+	saveMu  sync.Mutex
+	path    string
 }
 
 func loadBans(path string) (*banList, error) {
-	b := &banList{m: map[netip.Prefix]Ban{}, path: path}
-	if path != "" {
-		data, err := os.ReadFile(path)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-		case err != nil:
-			return nil, err
-		default:
-			var list []Ban
-			if err := json.Unmarshal(data, &list); err != nil {
-				return nil, err
-			}
-			now := time.Now()
-			for _, x := range list {
-				if x.Expires.IsZero() || x.Expires.After(now) {
-					b.m[x.Prefix.Masked()] = x
-				}
-			}
+	b := &banList{m: make(map[netip.Prefix]*banEntry), lengths: make(map[int]int), path: path}
+	if path == "" {
+		return b, nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return b, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var list []Ban
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for _, x := range list {
+		if x.Expires.IsZero() || x.Expires.After(now) {
+			x.Prefix = x.Prefix.Masked()
+			b.insert(x, false)
 		}
 	}
-	b.rebuildLocked()
+	for len(b.auto) > maxAutoBans {
+		b.drop(b.auto[0])
+	}
+	b.dirty = len(b.m) != len(list)
 	return b, nil
 }
 
-func (b *banList) rebuildLocked() {
-	ps := make([]netip.Prefix, 0, len(b.m))
-	for p := range b.m {
-		ps = append(ps, p)
-	}
-	b.set.Store(NewPrefixSet(ps))
-}
-
 func (b *banList) contains(a netip.Addr) bool {
-	s := b.set.Load()
-	if s.Len() == 0 || !s.Contains(a) {
-		return false
-	}
-	// Check expiry lazily; the janitor removes the entry later.
+	a = a.Unmap()
 	now := time.Now()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	a = a.Unmap()
-	lens := s.lens4
-	if a.Is6() {
-		lens = s.lens6
-	}
-	for _, bits := range lens {
-		p, _ := a.Prefix(bits)
-		if x, ok := b.m[p]; ok && (x.Expires.IsZero() || x.Expires.After(now)) {
-			return true
+	for bits := range b.lengths {
+		p, err := a.Prefix(bits)
+		if err == nil {
+			if x := b.m[p]; x != nil && (x.Expires.IsZero() || x.Expires.After(now)) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+func (b *banList) drop(x *banEntry) {
+	if x.Source == "auto" {
+		heap.Remove(&b.auto, x.index)
+	}
+	delete(b.m, x.Prefix)
+	n := x.Prefix.Bits()
+	b.lengths[n]--
+	if b.lengths[n] == 0 {
+		delete(b.lengths, n)
+	}
+	b.dirty = true
+}
+
+func (b *banList) insert(x Ban, enforceCap bool) {
+	if old := b.m[x.Prefix]; old != nil {
+		if old.Source != "auto" && x.Source == "auto" && (old.Expires.IsZero() || old.Expires.After(time.Now())) {
+			return
+		}
+		b.drop(old)
+	}
+	e := &banEntry{Ban: x}
+	b.m[x.Prefix] = e
+	b.lengths[x.Prefix.Bits()]++
+	if x.Source == "auto" {
+		if enforceCap && len(b.auto) >= maxAutoBans {
+			b.drop(b.auto[0])
+		}
+		heap.Push(&b.auto, e)
+	}
+	b.dirty = true
+}
+
 func (b *banList) add(p netip.Prefix, d time.Duration, reason, source string) Ban {
-	p = p.Masked()
 	now := time.Now()
-	x := Ban{Prefix: p, Reason: reason, Source: source, Created: now}
+	x := Ban{Prefix: p.Masked(), Reason: reason, Source: source, Created: now}
 	if d > 0 {
 		x.Expires = now.Add(d)
 	}
 	b.mu.Lock()
-	b.m[p] = x
-	b.rebuildLocked()
-	b.saveLocked()
+	b.insert(x, true)
+	x = b.m[x.Prefix].Ban
 	b.mu.Unlock()
+	if source != "auto" {
+		b.flush()
+	}
 	return x
 }
 
 func (b *banList) remove(p netip.Prefix) bool {
-	p = p.Masked()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if _, ok := b.m[p]; !ok {
-		return false
+	x := b.m[p.Masked()]
+	if x != nil {
+		b.drop(x)
 	}
-	delete(b.m, p)
-	b.rebuildLocked()
-	b.saveLocked()
-	return true
+	b.mu.Unlock()
+	if x != nil {
+		b.flush()
+	}
+	return x != nil
 }
 
 func (b *banList) expire(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	changed := false
-	for p, x := range b.m {
+	for _, x := range b.m {
 		if !x.Expires.IsZero() && !x.Expires.After(now) {
-			delete(b.m, p)
-			changed = true
+			b.drop(x)
 		}
-	}
-	if changed {
-		b.rebuildLocked()
-		b.saveLocked()
 	}
 }
 
@@ -139,7 +193,7 @@ func (b *banList) list() []Ban {
 	now := time.Now()
 	for _, x := range b.m {
 		if x.Expires.IsZero() || x.Expires.After(now) {
-			out = append(out, x)
+			out = append(out, x.Ban)
 		}
 	}
 	b.mu.RUnlock()
@@ -147,26 +201,65 @@ func (b *banList) list() []Ban {
 	return out
 }
 
-func (b *banList) saveLocked() {
+func (b *banList) run(ctx context.Context) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			b.flush()
+			return
+		case <-t.C:
+			b.flush()
+		}
+	}
+}
+
+func (b *banList) flush() error {
 	if b.path == "" {
-		return
+		return nil
+	}
+	// Serialize snapshots with publication, but never hold mu during encoding or I/O.
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
+	b.mu.Lock()
+	if !b.dirty {
+		b.mu.Unlock()
+		return nil
 	}
 	list := make([]Ban, 0, len(b.m))
 	for _, x := range b.m {
-		list = append(list, x)
+		list = append(list, x.Ban)
 	}
-	data, err := json.MarshalIndent(list, "", "  ")
+	b.dirty = false
+	b.mu.Unlock()
+
+	err := b.writeSnapshot(list)
 	if err != nil {
-		return
-	}
-	tmp := b.path + ".tmp"
-	if dir := filepath.Dir(b.path); dir != "" {
-		_ = os.MkdirAll(dir, 0o750)
-	}
-	if err = os.WriteFile(tmp, data, 0o600); err == nil {
-		err = os.Rename(tmp, b.path)
-	}
-	if err != nil {
+		b.mu.Lock()
+		b.dirty = true
+		b.mu.Unlock()
 		slog.Error("cannot persist bans", "err", err)
 	}
+	return err
+}
+
+func (b *banList) writeSnapshot(list []Ban) error {
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o750); err != nil {
+		return err
+	}
+	tmp := b.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	if err = enc.Encode(list); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp, b.path)
 }

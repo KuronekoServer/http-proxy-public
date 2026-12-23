@@ -52,6 +52,7 @@ type Logger struct {
 	failed  chan struct{}
 	err     error
 	digest  hash.Hash
+	buf     bytes.Buffer
 
 	f    *os.File
 	bw   *bufio.Writer
@@ -86,16 +87,19 @@ func Open(opt Options) (*Logger, error) {
 	return l, nil
 }
 
-// Log transfers ownership of the record to the writer. EndTime defaults to
-// now and StartTime defaults to EndTime. Stop all producers before Close.
-func (l *Logger) Log(r *Record) {
+// Log transfers ownership to the writer and returns the estimated line size.
+// EndTime defaults to now and StartTime to EndTime. Stop producers before Close.
+func (l *Logger) Log(r *Record) int {
 	if r.EndTime.IsZero() {
 		r.EndTime = time.Now()
 	}
 	if r.StartTime.IsZero() {
 		r.StartTime = r.EndTime
 	}
+	r.DurationMs = r.EndTime.Sub(r.StartTime).Milliseconds()
+	size := r.prepare(l.opt.HashChain)
 	l.ch <- r
+	return size
 }
 
 // Close flushes all queued records and closes the current file.
@@ -124,8 +128,14 @@ func (l *Logger) fail(err error) {
 func (l *Logger) loop() {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
+	var space spaceMonitor
+	space.check(l.opt.Dir, time.Now())
+	check := time.NewTicker(time.Minute)
+	defer check.Stop()
 	for {
 		select {
+		case now := <-check.C:
+			space.check(l.opt.Dir, now)
 		case r, ok := <-l.ch:
 			if !ok {
 				l.closeFile()
@@ -142,6 +152,33 @@ func (l *Logger) loop() {
 			}
 		}
 	}
+}
+
+type spaceMonitor struct {
+	warned, critical time.Time
+}
+
+func (m *spaceMonitor) check(dir string, now time.Time) {
+	free := freePercent(dir)
+	level, report := m.level(free, now)
+	if report {
+		slog.Log(context.Background(), level, "low access log disk space", "dir", dir, "free_percent", free)
+	}
+}
+
+func (m *spaceMonitor) level(free float64, now time.Time) (slog.Level, bool) {
+	if free >= 20 {
+		return 0, false
+	}
+	level, last := slog.LevelWarn, &m.warned
+	if free < 5 {
+		level, last = slog.LevelError, &m.critical
+	}
+	if now.Sub(*last) < time.Hour {
+		return 0, false
+	}
+	*last = now
+	return level, true
 }
 
 func (l *Logger) write(r *Record) {
@@ -161,18 +198,20 @@ func (l *Logger) write(r *Record) {
 	r.Seq = l.seq
 	r.Time = r.EndTime.In(l.opt.Location).Format(TimeLayout)
 	r.Start = r.StartTime.In(l.opt.Location).Format(TimeLayout)
-	r.DurationMs = r.EndTime.Sub(r.StartTime).Milliseconds()
 	r.Hash = ""
 	if l.opt.HashChain {
 		r.Prev = l.prev
 	} else {
 		r.Prev = ""
 	}
-	body, err := json.Marshal(r)
-	if err != nil {
+	l.buf.Reset()
+	enc := json.NewEncoder(&l.buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
 		l.fail(err)
 		return
 	}
+	body := l.buf.Bytes()[:l.buf.Len()-1]
 	if l.opt.HashChain {
 		h := chainHash(l.prev, body)
 		l.prev = h

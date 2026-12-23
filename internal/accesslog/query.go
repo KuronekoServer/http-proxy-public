@@ -219,7 +219,7 @@ var csvColumnsJA = []string{
 	"メソッド", "URL", "接続先ホスト名", "接続先IPアドレス", "接続先ポート",
 	"当サーバ発信元IPアドレス", "当サーバ発信元ポート",
 	"HTTPステータスまたはSOCKS5応答", "処理結果", "送信バイト数(利用者→接続先)", "受信バイト数(接続先→利用者)",
-	"User-Agent", "エラー詳細", "ハッシュ値",
+	"User-Agent", "エラー詳細", "ハッシュ値", "集約件数",
 }
 
 var csvColumnsEN = []string{
@@ -228,7 +228,7 @@ var csvColumnsEN = []string{
 	"method", "url", "dest_host", "dest_ip", "dest_port",
 	"out_ip", "out_port",
 	"status", "result", "bytes_up", "bytes_down",
-	"user_agent", "error", "hash",
+	"user_agent", "error", "hash", "repeat",
 }
 
 // Exporter writes records in one output format.
@@ -325,7 +325,7 @@ func (e *csvExporter) Write(r *Record, _ []byte) error {
 		r.Method, r.URL, r.DestHost, r.DestIP, itoaZ(r.DestPort),
 		r.OutIP, itoaZ(r.OutPort),
 		strconv.Itoa(r.Status), r.Result, strconv.FormatInt(r.BytesUp, 10), strconv.FormatInt(r.BytesDown, 10),
-		r.UserAgent, r.Error, r.Hash,
+		r.UserAgent, r.Error, r.Hash, itoaZ(r.Repeat),
 	}
 	// Quoting alone does not prevent spreadsheet formula evaluation.
 	for i, v := range fields {
@@ -378,11 +378,12 @@ func (e *textExporter) Write(r *Record, _ []byte) error {
   User-Agent     : %s
   接続ID         : %s
   ハッシュ値     : %s
+  集約件数       : %s
 
 `, e.n, r.Seq, r.Start, r.Time, r.DurationMs, utcOf(r.Time),
 		r.ClientIP, r.ClientPort, r.LocalIP, r.LocalPort, r.Listener, r.Proto,
 		printable(r.Method), printable(r.URL), printable(dest), dash(r.OutIP), dash(itoaZ(r.OutPort)),
-		printable(r.Result), r.Proto, r.Status, printable(dash(r.Error)), r.BytesUp, r.BytesDown, printable(dash(r.UserAgent)), r.ConnID, dash(r.Hash))
+		printable(r.Result), r.Proto, r.Status, printable(dash(r.Error)), r.BytesUp, r.BytesDown, printable(dash(r.UserAgent)), r.ConnID, dash(r.Hash), dash(itoaZ(r.Repeat)))
 	return err
 }
 

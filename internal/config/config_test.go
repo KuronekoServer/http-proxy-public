@@ -15,8 +15,22 @@ func TestExample(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Limits.PerDestBandwidth != 8<<20 || c.Server.ForwardedFor != "on" || !c.ACL.DenyPrivateDestinations {
+	if c.Limits.PerIPLogPerDay != 128<<20 || Default().Limits.PerIPLogPerDay != 128<<20 ||
+		c.Limits.PerDestBandwidth != 8<<20 || c.Server.ForwardedFor != "on" || !c.ACL.DenyPrivateDestinations {
 		t.Fatal(c)
+	}
+}
+
+func TestLogQuotaSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for value, want := range map[string]ByteSize{"0": 0, "4KB": 4096, "-1": -1} {
+		if err := os.WriteFile(path, []byte("limits: {per_ip_log_per_day: "+value+"}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if (err != nil) != (want < 0) || err == nil && c.Limits.PerIPLogPerDay != want {
+			t.Fatal(value, c, err)
+		}
 	}
 }
 

@@ -36,22 +36,23 @@ type Dashboard struct {
 }
 
 type Server struct {
-	cfg       *config.Config
-	guard     *guard.Guard
-	stats     *stats.Stats
-	loc       *time.Location
-	dialer    *Dialer
-	transport *http.Transport
-	cert      *certReloader
-	logs      *accesslog.Logger
-	ready     chan struct{}
-	endpoints map[string][]string
-	live      sync.Map // connection id -> close function
-	quicPeers sync.Map // QUIC connections must retain their admitted tuple
-	workers   sync.WaitGroup
-	active    atomic.Int64
-	stopping  atomic.Bool
-	grace     time.Duration
+	cfg               *config.Config
+	guard             *guard.Guard
+	stats             *stats.Stats
+	loc               *time.Location
+	dialer            *Dialer
+	transportTemplate *http.Transport
+	cert              *certReloader
+	logs              *accesslog.Logger
+	refusals          refusals
+	ready             chan struct{}
+	endpoints         map[string][]string
+	live              sync.Map // connection id -> close function
+	quicPeers         sync.Map // QUIC connections must retain their admitted tuple
+	workers           sync.WaitGroup
+	active            atomic.Int64
+	stopping          atomic.Bool
+	grace             time.Duration
 
 	// Initialized from bound addresses before any handlers run.
 	pageListeners []pageListener
@@ -105,7 +106,7 @@ func newServer(c *config.Config, self []netip.Addr) (*Server, error) {
 	// HTTP/1 upstream keeps multiplexed clients off the same outbound socket.
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
-	s.transport = &http.Transport{Proxy: nil, Protocols: protocols, DisableCompression: true,
+	s.transportTemplate = &http.Transport{Proxy: nil, Protocols: protocols, DisableCompression: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := splitTarget(addr, 0)
 			if err != nil {
@@ -116,7 +117,7 @@ func newServer(c *config.Config, self []netip.Addr) (*Server, error) {
 			}
 			return s.dialer.Dial(ctx, host, port)
 		},
-		MaxIdleConns: 1024, MaxIdleConnsPerHost: 16, IdleConnTimeout: l.IdleTimeout.Duration,
+		MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: min(30*time.Second, l.IdleTimeout.Duration),
 		MaxResponseHeaderBytes: int64(l.MaxHeaderBytes), TLSHandshakeTimeout: l.ConnectTimeout.Duration,
 		ResponseHeaderTimeout: l.IdleTimeout.Duration, ExpectContinueTimeout: time.Second}
 	return s, nil
@@ -137,6 +138,30 @@ type connection struct {
 	close         func()
 	peer          func() net.Addr
 	closing       atomic.Bool
+	mu            sync.Mutex
+	transport     *http.Transport
+}
+
+func (ci *connection) upstream(template *http.Transport) *http.Transport {
+	ci.mu.Lock()
+	defer ci.mu.Unlock()
+	if ci.closing.Load() {
+		return nil
+	}
+	if ci.transport == nil {
+		ci.transport = template.Clone()
+	}
+	return ci.transport
+}
+
+func (ci *connection) retire() {
+	ci.closing.Store(true)
+	ci.mu.Lock()
+	tr := ci.transport
+	ci.mu.Unlock()
+	if tr != nil {
+		tr.CloseIdleConnections()
+	}
 }
 
 func addr(a net.Addr) netip.AddrPort {
@@ -158,20 +183,15 @@ func (s *Server) admit(name string, remote, local net.Addr, closeConn func()) (*
 	if r != guard.OK {
 		s.stats.Deny(string(r))
 		closeConn()
-		// Rejections precede TLS and request parsing. Only the accepted
-		// socket tuple is known, and no outbound connection exists.
-		b := addr(local)
-		s.logs.Log(&accesslog.Record{
-			ConnID: s.stats.NewID(), Listener: name, Method: "ACCEPT", Result: string(r),
-			ClientIP: a.Addr().String(), ClientPort: int(a.Port()),
-			LocalIP: b.Addr().String(), LocalPort: int(b.Port()),
-		})
+		s.refuse(name, r, a, addr(local), time.Now())
 		return nil, nil
 	}
-	ci := &connection{id: s.stats.NewID(), name: name, client: a, local: addr(local), close: closeConn}
+	ci := &connection{id: s.stats.NewID(), name: name, client: a, local: addr(local)}
+	ci.close = func() { ci.retire(); closeConn() }
 	s.stats.ConnOpened(name)
-	s.live.Store(ci.id, closeConn)
+	s.live.Store(ci.id, ci.close)
 	return ci, func() {
+		ci.retire()
 		s.live.Delete(ci.id)
 		release()
 		s.stats.ConnClosed(name)
@@ -220,6 +240,32 @@ type endpoint struct {
 	close    func()
 }
 
+// Limit unread uploads across multiplexed streams and QUIC window growth.
+const (
+	streamWindow            = 256 << 10
+	connectionWindow        = 512 << 10
+	http2FrameSize          = 16 << 10
+	quicMaxStreamWindow     = 512 << 10
+	quicMaxConnectionWindow = 1 << 20
+)
+
+func http2Config(lim config.Limits) *http.HTTP2Config {
+	return &http.HTTP2Config{
+		MaxConcurrentStreams: lim.MaxConcurrentStreams, WriteByteTimeout: lim.IdleTimeout.Duration,
+		MaxReceiveBufferPerConnection: connectionWindow, MaxReceiveBufferPerStream: streamWindow,
+		MaxReadFrameSize: http2FrameSize,
+	}
+}
+
+func quicConfig(lim config.Limits) *quic.Config {
+	return &quic.Config{
+		MaxIncomingStreams: int64(lim.MaxConcurrentStreams), MaxIncomingUniStreams: 3,
+		InitialStreamReceiveWindow: streamWindow, InitialConnectionReceiveWindow: connectionWindow,
+		MaxStreamReceiveWindow: quicMaxStreamWindow, MaxConnectionReceiveWindow: quicMaxConnectionWindow,
+		MaxIdleTimeout: lim.IdleTimeout.Duration, HandshakeIdleTimeout: lim.HeaderTimeout.Duration,
+	}
+}
+
 func (s *Server) tcp(l *guardedListener) endpoint {
 	lim := s.cfg.Limits
 	if l.name == "socks5" || l.name == "socks5_tls" {
@@ -234,7 +280,7 @@ func (s *Server) tcp(l *guardedListener) endpoint {
 		}, shutdown: func(context.Context) error { return l.Close() }, close: func() { l.Close() }}
 	}
 	srv := &http.Server{Handler: s, ReadHeaderTimeout: lim.HeaderTimeout.Duration, IdleTimeout: lim.IdleTimeout.Duration, MaxHeaderBytes: lim.MaxHeaderBytes,
-		HTTP2: &http.HTTP2Config{MaxConcurrentStreams: lim.MaxConcurrentStreams, WriteByteTimeout: lim.IdleTimeout.Duration},
+		HTTP2: http2Config(lim),
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			if tc, ok := c.(*tls.Conn); ok {
 				c = tc.NetConn()
@@ -255,11 +301,7 @@ func (s *Server) udp(pc net.PacketConn) (endpoint, error) {
 	if lim.QUICRetry {
 		tr.VerifySourceAddress = func(net.Addr) bool { return true }
 	}
-	ln, err := tr.Listen(http3.ConfigureTLSConfig(s.cert.config(http3.NextProtoH3)), &quic.Config{
-		MaxIncomingStreams: int64(lim.MaxConcurrentStreams), MaxIncomingUniStreams: 3,
-		MaxStreamReceiveWindow: 1 << 20, MaxConnectionReceiveWindow: 4 << 20,
-		MaxIdleTimeout: lim.IdleTimeout.Duration, HandshakeIdleTimeout: lim.HeaderTimeout.Duration,
-	})
+	ln, err := tr.Listen(http3.ConfigureTLSConfig(s.cert.config(http3.NextProtoH3)), quicConfig(lim))
 	if err != nil {
 		tr.Close()
 		pc.Close()
@@ -322,6 +364,7 @@ func (s *Server) maintain(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-tick.C:
+			s.flushRefusals(now)
 			s.quicPeers.Range(func(_, v any) bool {
 				ci := v.(*connection)
 				if addr(ci.peer()) != ci.client {
@@ -346,7 +389,10 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, s.logs.Close()) }()
+	defer func() {
+		s.flushRefusals(time.Time{})
+		err = errors.Join(err, s.logs.Close())
+	}()
 	var eps []endpoint
 	li := s.cfg.Listen
 	for name, addrs := range map[string][]string{"http": li.HTTP, "https": li.HTTPS, "http3": li.HTTP3, "socks5": li.SOCKS5, "socks5_tls": li.SOCKS5TLS} {
@@ -408,6 +454,5 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 	for s.active.Load() > 0 {
 		time.Sleep(time.Millisecond)
 	}
-	s.transport.CloseIdleConnections()
-	return err
+	return errors.Join(err, s.guard.FlushBans())
 }

@@ -209,7 +209,9 @@ dashboard:
 - **ログの圧縮**。`log.compress` の既定値は `false` です。この例では `true` にして、最新日を除く確定済みの JSONL を gzip で圧縮します。起動時に残っていた分も順次圧縮します。マニフェストは圧縮前の内容を照合するためにそのまま残します。無効に戻しても圧縮済みのログを読み取れ、保存期間を過ぎると両形式とも削除されます。[圧縮と検証の手順](LOGGING.md#日次ファイルの圧縮)
 - **管理画面**。HTTP Basic 認証とループバックの接続元 ACL を設定します。平文 HTTP はサーバー内のループバックだけで使い、管理端末との間は SSH で暗号化します。設定や拒否リストの変更は `sudo systemctl restart kproxy` で反映します。
 
-合成データでの測定では、アクセスログは1件約650バイトで、gzip 圧縮後は約5分の1でした。1日10万件を365日分保存する場合、圧縮分だけで約4.7 GB が目安です。これは概算なので、試験運用で測った件数・日次容量・圧縮率に置き換え、最新日の未圧縮分、圧縮中の一時ファイル、OS や監査ログの分も確保します。ディスクが満杯でアクセスログを書けなくなると、kproxy は新規受付を停止します。
+合成データでの測定では、アクセスログは1件約650バイトで、gzip 圧縮後は約5分の1でした。1日10万件を365日分保存する場合、圧縮分だけで約4.7 GB が目安です。これは概算なので、試験運用で測った件数・日次容量・圧縮率に置き換え、最新日の未圧縮分、圧縮中の一時ファイル、OS や監査ログの分も確保します。
+
+`limits.per_ip_log_per_day` は、利用者ごとに1日に書き込むアクセスログのバイト数の上限です。既定値は `128MB` で、上限に達した利用者からの要求は `server.timezone` で翌日になるまで拒否します。ログ保存先の空き容量が20%未満になると運用ログに警告を出し、5%未満ではエラーとして記録します。ディスクが満杯でアクセスログを書けなくなると、新規受付を停止します。
 
 ## 5. Let's Encrypt 証明書
 
@@ -277,6 +279,31 @@ sudoedit /etc/nftables.conf
 flush ruleset
 
 table inet kproxy_filter {
+    set tcp_rate_v4 {
+        type ipv4_addr
+        flags dynamic,timeout
+        size 65536
+        timeout 1m
+    }
+    set tcp_rate_v6 {
+        type ipv6_addr
+        flags dynamic,timeout
+        size 65536
+        timeout 1m
+    }
+    set udp_rate_v4 {
+        type ipv4_addr
+        flags dynamic,timeout
+        size 65536
+        timeout 1m
+    }
+    set udp_rate_v6 {
+        type ipv6_addr
+        flags dynamic,timeout
+        size 65536
+        timeout 1m
+    }
+
     chain input {
         type filter hook input priority filter; policy drop;
         iifname "lo" accept
@@ -288,8 +315,10 @@ table inet kproxy_filter {
         ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
         tcp dport 22 accept
 
-        ct state new tcp dport 8443 tcp flags & (fin | syn | rst | ack) == syn limit rate over 200/second burst 400 packets counter drop
-        ct state new udp dport 8443 limit rate over 500/second burst 1000 packets counter drop
+        ct state new tcp dport 8443 tcp flags & (fin | syn | rst | ack) == syn update @tcp_rate_v4 { ip saddr limit rate over 20/second burst 60 packets } counter drop
+        ct state new tcp dport 8443 tcp flags & (fin | syn | rst | ack) == syn update @tcp_rate_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 20/second burst 60 packets } counter drop
+        ct state new udp dport 8443 update @udp_rate_v4 { ip saddr limit rate over 40/second burst 120 packets } counter drop
+        ct state new udp dport 8443 update @udp_rate_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 40/second burst 120 packets } counter drop
         tcp dport 8443 accept
         udp dport 8443 accept
     }
@@ -318,7 +347,9 @@ table inet kproxy_filter {
 
 出力制限は `kproxy` UID のソケットにだけ適用します。先頭の応答方向ルールは、着信した TCP・QUIC 接続への返信を許可します。その後、プロキシ自身の外向き通信は DNS の例外と公開宛先の TCP 80/443 に限定します。プロバイダー内部で使う公開アドレスがあれば該当 CIDR も拒否します。SMTP の明示的な拒否とカウンターは、意図しない試行の把握にも使います。ACL と許可ポートの両方を見直してから拡張してください。
 
-入力側のレートはホスト全体の初期値です。TCP は新規 SYN、UDP は conntrack 上の新規パケットを数えるため、QUIC の実際の接続数とは一致しません。IPv4・IPv6 の両方に適用されます。平文 HTTP や SOCKS5 を追加する場合は、TCP のレート制限行と許可行の `tcp dport 8443` を同じポート集合（例 `tcp dport { 8443, 1081 }`）に変更します。管理画面の 9090 は開けません。ホスト側で破棄しても上流回線の飽和は防げないため、大量トラフィックは提供元の緩和策も使います。
+入力側のレートは IPv4 アドレス単位、IPv6 は /64 単位です。単一の送信元が他の利用者の枠を使い切らないよう、ホスト全体で共有するレート上限は設けません。各セットは最大65,536件で、対象パケットが1分間届かない要素は期限切れになります。セットが満杯で新しい送信元を登録できない場合は、そのパケットを後続の許可ルールに通し、kproxy 側の制限を適用します。
+
+TCP は新規 SYN、UDP は conntrack 上の新規パケットを数えるため、QUIC の実際の接続数とは一致しません。平文 HTTP や SOCKS5 を追加する場合は、TCP のレート制限行と許可行の `tcp dport 8443` を同じポート集合（例 `tcp dport { 8443, 1081 }`）に変更します。管理画面の 9090 は開けません。ホスト側で破棄しても上流回線の飽和は防げないため、大量トラフィックは提供元の緩和策も使います。
 
 ```bash
 sudo nft -c -f /etc/nftables.conf && sudo nft -f /etc/nftables.conf
@@ -462,7 +493,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19090:127.0.0.1:9090 operator@pr
 
 ### 監視
 
-管理画面で同時接続・セッションと BAN を、外部監視で IPv4・IPv6 と有効なリスナーへの実際の中継を確認します。ホスト上ではログ書込エラー、再起動、CPU、FD、回線、ディスク容量と inode、NTP、証明書の期限を監視します。ディスクは容量・増加率に応じて、例として80%で警告、90%で当番へ通知します。
+管理画面で同時接続・セッションと BAN を、外部監視で IPv4・IPv6 と有効なリスナーへの実際の中継を確認します。ホスト上ではログ書込エラー、空き容量の警告、再起動、CPU、FD、回線、ディスク容量と inode、NTP、証明書の期限を監視します。ディスクは容量・増加率に応じて、例として80%で警告、90%で当番へ通知します。
+
+同梱の systemd ユニットは `MemoryMax=80%` でサービスのメモリ使用量を物理メモリの80%に制限します。上限内に収まらずサービスが OOM で停止した場合は、`Restart=on-failure` で再起動を試みます。
 
 ```bash
 sudo journalctl -u kproxy --since '1 hour ago' --no-pager

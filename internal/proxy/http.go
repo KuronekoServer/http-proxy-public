@@ -204,6 +204,7 @@ func (x *session) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer c.Close()
+		x.ci.retire()
 		if _, err = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 			x.failure(guard.ClientClosed, err)
 			return
@@ -290,6 +291,17 @@ func (w forwardWriter) Write(b []byte) (int, error) {
 
 func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, upgrade bool) {
 	s := x.server
+	tr := x.ci.upstream(s.transportTemplate)
+	if tr == nil {
+		x.failure(guard.ClientClosed, nil)
+		panic(http.ErrAbortHandler)
+	}
+	// A multiplexed handler can race connection teardown before RoundTrip.
+	defer func() {
+		if x.ci.closing.Load() {
+			tr.CloseIdleConnections()
+		}
+	}()
 	cfg := s.cfg.Server
 	upstream, cancel := context.WithCancel(x.ctx)
 	defer cancel()
@@ -309,7 +321,7 @@ func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, up
 	}
 	via := strings.TrimPrefix(r.Proto, "HTTP/") + " " + cfg.VisibleHostname
 	var switched bool
-	rp := httputil.ReverseProxy{Transport: s.transport, BufferPool: buffers{},
+	rp := httputil.ReverseProxy{Transport: tr, BufferPool: buffers{},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.Out.Host = pr.Out.URL.Host
 			pr.Out.Trailer = nil
@@ -352,6 +364,7 @@ func (x *session) forward(w http.ResponseWriter, r *http.Request, u *url.URL, up
 					return err
 				}
 				defer c.Close()
+				x.ci.retire()
 				switched = true
 				x.record.Status = 101
 				headers := *res

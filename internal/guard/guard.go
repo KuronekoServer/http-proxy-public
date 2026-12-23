@@ -35,6 +35,7 @@ const (
 	TooManyConns    Reason = "DENIED_CLIENT_CONN_LIMIT"
 	ConnRateLimited Reason = "DENIED_CLIENT_CONN_RATE"
 	ReqRateLimited  Reason = "DENIED_CLIENT_REQUEST_RATE"
+	LogQuota        Reason = "DENIED_LOG_QUOTA"
 	PortDenied      Reason = "DENIED_PORT"
 	DestIPDenied    Reason = "DENIED_DEST_IP"
 	DomainDenied    Reason = "DENIED_DOMAIN"
@@ -85,8 +86,9 @@ type destState struct {
 }
 
 type clientShard struct {
-	mu sync.Mutex
-	m  map[netip.Addr]*clientState
+	mu   sync.Mutex
+	m    map[netip.Addr]*clientState
+	logs dailyLogs
 }
 
 type destShard struct {
@@ -100,6 +102,7 @@ type ViolationHook func(b Ban)
 type Guard struct {
 	clock  atomic.Pointer[tick]
 	cfg    *config.Config
+	loc    *time.Location
 	global atomic.Int64
 
 	clients [nShards]clientShard
@@ -123,6 +126,7 @@ type Guard struct {
 func New(cfg *config.Config, selfAddrs []netip.Addr) (*Guard, error) {
 	g := &Guard{cfg: cfg, self: map[netip.Addr]struct{}{}, domains: map[string]struct{}{}}
 	g.clock.Store(&tick{time.Now(), make(chan struct{})})
+	g.loc = cfg.Location()
 	for i := range g.clients {
 		g.clients[i].m = make(map[netip.Addr]*clientState)
 		g.dests[i].m = make(map[netip.Addr]*destState)
@@ -291,6 +295,9 @@ func (g *Guard) AdmitConn(a netip.Addr) (release func(), r Reason) {
 	if g.bans.contains(a) {
 		return nil, Banned
 	}
+	if g.LogBytes(a, time.Now(), 0) {
+		return nil, LogQuota
+	}
 	if n := g.global.Add(1); g.cfg.Limits.MaxConnections > 0 && n > int64(g.cfg.Limits.MaxConnections) {
 		g.global.Add(-1)
 		return nil, ServerFull
@@ -336,7 +343,7 @@ func (g *Guard) AdmitConn(a netip.Addr) (release func(), r Reason) {
 	}, OK
 }
 
-// AllowRequest applies the per-client request rate (HTTP requests, CONNECT,
+// AllowRequest applies the per-client limits (HTTP requests, CONNECT,
 // SOCKS commands).
 func (g *Guard) AllowRequest(a netip.Addr) Reason {
 	if g.IsBanned(a) {
@@ -346,6 +353,9 @@ func (g *Guard) AllowRequest(a netip.Addr) Reason {
 		return OK
 	}
 	now := time.Now()
+	if g.LogBytes(a, now, 0) {
+		return LogQuota
+	}
 	sh, st := g.client(g.ClientKey(a), now)
 	if st == nil {
 		sh.mu.Unlock()
@@ -529,7 +539,7 @@ func (g *Guard) Violation(a netip.Addr, r Reason) {
 	sh.mu.Unlock()
 	if trip {
 		b := g.Ban(g.KeyPrefix(a), ab.BanDuration.Duration, "auto: "+string(r), "auto")
-		if g.OnBan != nil {
+		if g.OnBan != nil && b.Source == "auto" {
 			g.OnBan(b)
 		}
 	}
@@ -544,6 +554,7 @@ func (g *Guard) Unban(p netip.Prefix) bool  { return g.bans.remove(p) }
 func (g *Guard) Bans() []Ban                { return g.bans.list() }
 func (g *Guard) IsBanned(a netip.Addr) bool { return g.bans.contains(a) }
 func (g *Guard) GlobalConns() int64         { return g.global.Load() }
+func (g *Guard) FlushBans() error           { return g.bans.flush() }
 
 // ClientInfo is a snapshot for the dashboard.
 type ClientInfo struct {
@@ -601,6 +612,11 @@ func itoa(i int) string {
 
 // Run removes idle state and expired bans until ctx is done.
 func (g *Guard) Run(ctx context.Context) {
+	if g.bans.path != "" {
+		var saves sync.WaitGroup
+		saves.Go(func() { g.bans.run(ctx) })
+		defer saves.Wait()
+	}
 	var ticks <-chan time.Time
 	if g.cfg.Limits.PerIPBandwidth > 0 || g.cfg.Limits.PerDestBandwidth > 0 {
 		clock := time.NewTicker(25 * time.Millisecond)

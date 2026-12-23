@@ -160,6 +160,7 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 		lang = preferredPageLanguage(r.Header.Values("Accept-Language"))
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Security-Policy", pageCSP)
 	w.Header().Add("Vary", "Accept-Language")
@@ -189,7 +190,11 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 			data.Version = version.Version
 		}
 	} else {
-		data.Status = fmt.Sprintf("%d %s", code, (pageText{statusJapanese[code], http.StatusText(code)}).In(data.English))
+		title := pageText{statusJapanese[code], http.StatusText(code)}
+		if reason == guard.LogQuota {
+			title = pageText{"アクセスログの上限超過", "Daily access log limit reached"}
+		}
+		data.Status = fmt.Sprintf("%d %s", code, title.In(data.English))
 		data.Message, data.Code, data.Client = msg.In(data.English), reason, x.record.ClientIP
 	}
 	_ = page.Execute(w, data)
@@ -225,6 +230,8 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 		kind, msg = "proxy_loop_detected", pageText{"プロキシへの再接続を拒否しました。", "A connection back to this proxy was refused."}
 	case guard.ReqRateLimited:
 		status, msg = 429, pageText{"リクエスト数が上限に達しました。", "The request limit was reached."}
+	case guard.LogQuota:
+		status, msg = 429, pageText{"この接続元の本日分のアクセスログが上限に達しました。日付が変わってから再度お試しください。", "The daily access log limit for this client has been reached. Please try again after midnight in the proxy's time zone."}
 	case guard.ServerFull, guard.DestBusy, guard.DestRateLimited:
 		status, kind, msg = 503, "connection_limit_reached", pageText{"接続先への通信を制限しています。", "Connections to the destination are being limited."}
 	case guard.DNSFailure:
@@ -236,7 +243,7 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 	case guard.UpstreamError:
 		status, kind, msg = 502, "http_protocol_error", pageText{"接続先との通信に失敗しました。", "Communication with the destination failed."}
 	}
-	drop := reason == guard.Banned || reason == guard.ReqRateLimited || x.server.guard.IsBanned(x.ci.client.Addr())
+	drop := reason == guard.Banned || reason == guard.ReqRateLimited || reason == guard.LogQuota || x.server.guard.IsBanned(x.ci.client.Addr())
 	if r.ProtoMajor == 1 && (drop || r.ContentLength != 0) {
 		w.Header().Set("Connection", "close")
 		r.Close = true

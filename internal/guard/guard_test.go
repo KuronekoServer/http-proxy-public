@@ -84,6 +84,9 @@ func TestLimitsAndAutoBan(t *testing.T) {
 	if g.AllowRequest(a) != OK || g.AllowRequest(b) != ReqRateLimited || g.AllowRequest(a) != Banned {
 		t.Fatal("auto ban")
 	}
+	if err := g.FlushBans(); err != nil {
+		t.Fatal(err)
+	}
 	g, err = New(c, nil)
 	if err != nil {
 		t.Fatal(err)

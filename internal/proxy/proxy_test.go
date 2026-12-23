@@ -248,7 +248,7 @@ func TestConnectBufferedAndStop(t *testing.T) {
 }
 func TestMultiplexed(t *testing.T) {
 	target := echo(t)
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "forward") }))
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.RemoteAddr) }))
 	defer up.Close()
 	cfg := testConfig(t, int(target.Port()), int(addr(up.Listener.Addr()).Port()))
 	setCert(t, cfg)
@@ -258,30 +258,39 @@ func TestMultiplexed(t *testing.T) {
 	for major, name := range map[int]string{2: "https", 3: "http3"} {
 		t.Run(name, func(t *testing.T) {
 			tc := &tls.Config{InsecureSkipVerify: true}
-			var tr http.RoundTripper
-			if major == 2 {
-				h := &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true}
-				defer h.CloseIdleConnections()
-				tr = h
-			} else {
+			client := func() http.RoundTripper {
+				if major == 2 {
+					h := &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: true}
+					t.Cleanup(h.CloseIdleConnections)
+					return h
+				}
 				h := &http3.Transport{TLSClientConfig: tc}
-				defer h.Close()
-				tr = h
+				t.Cleanup(func() { h.Close() })
+				return h
 			}
+			tr := client()
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
 			base := "https://" + s.endpoints[name][0]
-			req, err := http.NewRequestWithContext(ctx, "GET", base+"/test", nil)
-			check(t, err)
-			req.Host = up.Listener.Addr().String()
-			res, err := tr.RoundTrip(req)
-			check(t, err)
-			if got := body(t, res); res.ProtoMajor != major || got != "forward" {
-				t.Fatal(res.Proto, got)
+			get := func(tr http.RoundTripper) string {
+				t.Helper()
+				req, err := http.NewRequestWithContext(ctx, "GET", base+"/test", nil)
+				check(t, err)
+				req.Host = up.Listener.Addr().String()
+				res, err := tr.RoundTrip(req)
+				check(t, err)
+				if res.ProtoMajor != major || res.StatusCode != 200 {
+					t.Fatal(res.Proto, res.Status)
+				}
+				return body(t, res)
+			}
+			first := get(tr)
+			if first != get(tr) || first == get(client()) {
+				t.Fatal("incorrect upstream reuse")
 			}
 			pr, pw := io.Pipe()
 			defer pw.Close()
-			req, err = http.NewRequestWithContext(ctx, "CONNECT", base, pr)
+			req, err := http.NewRequestWithContext(ctx, "CONNECT", base, pr)
 			check(t, err)
 			req.Host = target.String()
 			resp, err := tr.RoundTrip(req)

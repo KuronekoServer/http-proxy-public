@@ -8,12 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
 	"github.com/KuronekoServer/http-proxy-public/internal/config"
 	"github.com/KuronekoServer/http-proxy-public/internal/version"
 )
@@ -49,6 +50,7 @@ func assertPageHeaders(t *testing.T, h http.Header, lang string) {
 		"Content-Type":     "text/html; charset=utf-8",
 		"Vary":             "Accept-Language",
 		"Cache-Control":    "no-store",
+		"X-Robots-Tag":     "noindex, nofollow",
 	} {
 		if got := h.Get(name); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
@@ -70,14 +72,25 @@ func assertPageCSP(t *testing.T, h http.Header, html string) {
 	}
 }
 
-func TestInformationPageDefaultsAndLanguage(t *testing.T) {
-	c := config.Default()
-	c.Log.Dir = t.TempDir()
-	c.AutoBan.StateFile = ""
-	c.Listen.HTTP = []string{"127.0.0.1:0", ":0"}
-	s, _ := start(t, c)
-	_, port, err := net.SplitHostPort(s.endpoints["http"][1])
+// Exercise public listener descriptions without binding public sockets.
+func informationPage(t *testing.T, c *config.Config, endpoints map[string][]string, target, language string) (http.Header, string) {
+	t.Helper()
+	s, err := newServer(c, nil)
 	check(t, err)
+	s.pageListeners = listPageListeners(endpoints)
+	x := &session{server: s, record: new(accesslog.Record)}
+	w := httptest.NewRecorder()
+	raw := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nAccept-Language: %s\r\n\r\n", target, c.Server.VisibleHostname, language)
+	r, err := http.ReadRequest(bufio.NewReader(strings.NewReader(raw)))
+	check(t, err)
+	x.info(w, r)
+	return w.Header(), w.Body.String()
+}
+
+func TestInformationPageDefaultsAndLanguage(t *testing.T) {
+	c := testConfig(t)
+	const port = "8080"
+	endpoints := map[string][]string{"http": {"127.0.0.1:8081", "0.0.0.0:" + port}}
 	for _, tt := range []struct{ name, target, header, lang string }{
 		{"default", "/", "", "ja"},
 		{"weighted regional preference", "/", "ja-JP;q=0.4, fr, EN-GB;q=0.9", "en"},
@@ -94,7 +107,7 @@ func TestInformationPageDefaultsAndLanguage(t *testing.T) {
 		{"unsupported query", "/?lang=fr", "en", "en"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h, html := requestPage(t, s, tt.target, tt.header, 200)
+			h, html := informationPage(t, c, endpoints, tt.target, tt.header)
 			assertPageHeaders(t, h, tt.lang)
 			assertPageCSP(t, h, html)
 			assertPageText(t, html, []string{`<html lang="` + tt.lang + `">`, `mailto:abuse@example.com`, `<dd><code>proxy.example.com</code></dd>`, `<td class="port">` + port + `</td>`, `<time datetime="`},
@@ -117,13 +130,10 @@ func TestInformationPageCustom(t *testing.T) {
 	c.Server.PrivacyURL = "https://example.com/privacy"
 	c.Server.SuppressVersion = false
 	c.Log.RetentionDays = 365
-	c.Listen.HTTP = append(c.Listen.HTTP, ":0")
-	c.Listen.HTTPS = []string{":0"}
-	setCert(t, c)
-	s, _ := start(t, c)
+	endpoints := map[string][]string{"http": {"127.0.0.1:8081", "0.0.0.0:8080"}, "https": {"0.0.0.0:8443"}}
 	for _, lang := range []string{"en", "ja"} {
 		t.Run(lang, func(t *testing.T) {
-			_, html := requestPage(t, s, "/?lang="+lang, "", 200)
+			_, html := informationPage(t, c, endpoints, "/?lang="+lang, "")
 			assertPageText(t, html, []string{
 				`<title>Proxy &lt;East&gt; &amp; &#34;West&#34;</title>`, `<h1>Proxy &lt;East&gt; &amp; &#34;West&#34;</h1>`,
 				`<p>&lt;script&gt;alert(&#34;test&#34;)&lt;/script&gt; &amp; info</p>`, "Example &amp; Co.",

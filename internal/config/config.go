@@ -142,6 +142,7 @@ type Limits struct {
 	PerIPConnBurst        int      `yaml:"per_ip_conn_burst"`
 	PerIPRequestRate      float64  `yaml:"per_ip_request_rate"`
 	PerIPRequestBurst     int      `yaml:"per_ip_request_burst"`
+	PerIPLogPerDay        ByteSize `yaml:"per_ip_log_per_day"`
 	PerIPBandwidth        ByteSize `yaml:"per_ip_bandwidth"`   // bytes/sec per client, 0 = unlimited
 	PerDestBandwidth      ByteSize `yaml:"per_dest_bandwidth"` // aggregate bytes sent per second per destination
 	PerDestMaxConnections int      `yaml:"per_dest_max_connections"`
@@ -217,6 +218,7 @@ func Default() *Config {
 			PerIPConnBurst:        60,
 			PerIPRequestRate:      50,
 			PerIPRequestBurst:     150,
+			PerIPLogPerDay:        128 << 20,
 			PerDestBandwidth:      8 << 20,
 			PerIPBandwidth:        2 << 20,
 			PerDestMaxConnections: 128,
@@ -374,6 +376,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	l := c.Limits
+	if l.PerIPLogPerDay < 0 {
+		add("limits.per_ip_log_per_day: negative value")
+	}
 	if l.IPv6PrefixLen < 32 || l.IPv6PrefixLen > 128 {
 		add("limits.ipv6_prefix_len: must be between 32 and 128")
 	}

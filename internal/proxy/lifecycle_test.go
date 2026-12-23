@@ -38,7 +38,7 @@ func TestHTTPSAbsoluteAndHeaderPolicy(t *testing.T) {
 			cfg.Server.ForwardedFor = policy
 			s, err := newServer(cfg, nil)
 			check(t, err)
-			s.transport.TLSClientConfig = &tls.Config{RootCAs: roots}
+			s.transportTemplate.TLSClientConfig = &tls.Config{RootCAs: roots}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)

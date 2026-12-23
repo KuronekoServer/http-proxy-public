@@ -5,7 +5,9 @@ package dashboard
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -162,6 +164,44 @@ func TestAuditFailurePreventsBan(t *testing.T) {
 	dispatch(t, s, request("POST", "/api/bans", `{"prefix":"192.0.2.1","reason":"test","duration_seconds":0}`), http.StatusInternalServerError)
 	if len(s.deps.Guard.Bans()) != 0 {
 		t.Fatal("ban accepted without a durable audit record")
+	}
+}
+
+func TestMixedLogSearch(t *testing.T) {
+	s := newTestServer(t)
+	const url = "/?a=1&b=<value>"
+	at := time.Date(2026, 12, 22, 9, 0, 0, 0, s.deps.Location)
+	old := accesslog.Record{Seq: 1, Start: at.Format(accesslog.TimeLayout), Time: at.Format(accesslog.TimeLayout), URL: url, Prev: strings.Repeat("0", 64)}
+	body, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Hash = fmt.Sprintf("%x", sha256.Sum256(append([]byte(old.Prev), body...)))
+	raw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.deps.LogDir, "access-20261222.jsonl")
+	if err := os.WriteFile(path, append(raw, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := accesslog.Open(accesslog.Options{Dir: s.deps.LogDir, Location: s.deps.Location, HashChain: true, BufferSize: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Log(&accesslog.Record{EndTime: at, URL: url, Repeat: 3})
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w := dispatch(t, s, request("POST", "/api/logs/search", `{"dest_host":"&b=<value>"}`), http.StatusOK)
+	var result struct{ Records []accesslog.Record }
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Records) != 2 ||
+		result.Records[0].URL != url || result.Records[1].URL != url || result.Records[1].Repeat != 3 {
+		t.Fatal(err, w.Body)
+	}
+	w = dispatch(t, s, request("POST", "/api/logs/verify", ""), http.StatusOK)
+	if !strings.Contains(w.Body.String(), `"ok":true`) {
+		t.Fatal(w.Body)
 	}
 }
 

@@ -272,7 +272,8 @@ byId("log-form").addEventListener("submit", event => {
       table("logs-table", "ログ検索結果",
         ["開始日時", "終了日時", "利用者", "接続先ホスト", "接続先 IP", "プロキシ発信元", "接続 ID", "結果", "応答"],
         result.records.map(r => [stamp(r.start), stamp(r.time), endpoint(r.client_ip, r.client_port),
-          r.dest_host || r.url, endpoint(r.dest_ip, r.dest_port), endpoint(r.out_ip, r.out_port), r.conn_id, r.result, r.status]), [3]);
+          r.dest_host || r.url, endpoint(r.dest_ip, r.dest_port), endpoint(r.out_ip, r.out_port), r.conn_id,
+          r.repeat ? r.result + "（" + number.format(r.repeat) + "件）" : r.result, r.status]), [3]);
     } catch (err) {
       byId("result-count").textContent = "";
       throw err;

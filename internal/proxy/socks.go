@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
 	"github.com/KuronekoServer/http-proxy-public/internal/guard"
 )
 
@@ -115,10 +116,6 @@ func (s *Server) socks(raw *trackedConn) {
 		deny(1, guard.BadRequest, nil)
 		return
 	}
-	if r := s.guard.AllowRequest(x.ci.client.Addr()); r != guard.OK {
-		deny(2, r, nil)
-		return
-	}
 	cmd := buf[1]
 	x.record.Method = map[byte]string{1: "CONNECT", 2: "BIND", 3: "UDP ASSOCIATE"}[cmd]
 	var host string
@@ -154,13 +151,17 @@ func (s *Server) socks(raw *trackedConn) {
 		return
 	}
 	// Closing with unread address bytes can reset TCP and lose the denial.
+	if r := s.guard.AllowRequest(x.ci.client.Addr()); r != guard.OK {
+		deny(2, r, nil)
+		return
+	}
 	if cmd != 1 {
 		deny(7, guard.MethodDenied, nil)
 		return
 	}
 	port := int(binary.BigEndian.Uint16(buf[:2]))
 	x.target(host, port)
-	x.record.URL = net.JoinHostPort(host, strconv.Itoa(port))
+	x.record.URL = accesslog.BoundTarget(net.JoinHostPort(host, strconv.Itoa(port)))
 	x.active.SetTarget(x.record.URL)
 	if r := s.guard.CheckPort(port, guard.KindSOCKS); r != guard.OK {
 		deny(2, r, nil)
