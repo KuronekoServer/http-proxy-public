@@ -10,7 +10,7 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.2.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.3.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
@@ -19,7 +19,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 ```bash
 set -euo pipefail
 repo=KuronekoServer/http-proxy-public
-ver=0.2.0
+ver=0.3.0
 format=tar
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -85,7 +85,7 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.2.0 の配布版では `kproxy 0.2.0` を表示します。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.3.0 の配布版では `kproxy 0.3.0` を表示します。
 
 ```sh
 go build -trimpath -o kproxy ./cmd/kproxy

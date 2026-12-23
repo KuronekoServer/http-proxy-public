@@ -28,7 +28,7 @@ jobs:
         run: |
           export PATH="/usr/lib/go-1.27/bin:$PATH"
           source /etc/os-release
-          bash packaging/ppa/build-source.sh 0.2.0 "$VERSION_CODENAME"
+          bash packaging/ppa/build-source.sh 0.3.0 "$VERSION_CODENAME"
       - name: Rebuild the extracted source and run lintian
         working-directory: dist/ppa
         run: |
@@ -41,7 +41,7 @@ jobs:
         run: |
           sudo apt-get install -y ./kproxy_*_amd64.deb
           kproxy version
-          test "$(kproxy version)" = "kproxy 0.2.0"
+          test "$(kproxy version)" = "kproxy 0.3.0"
           systemd-analyze verify kproxy.service
           test "$(systemctl is-enabled kproxy.service)" = disabled
           test "$(systemctl is-active kproxy.service)" = inactive

@@ -1,3 +1,10 @@
+kproxy (0.3.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Redesign the information page and support Japanese and English.
+  * Add settings for the service name, description, terms and privacy policy.
+
+ -- KuronekoServer <mirrors@krnk.org>  Thu, 24 Dec 2026 13:00:00 +0900
+
 kproxy (0.2.0-0ppa1) UNRELEASED; urgency=medium
 
   * Add optional gzip compression for finalized daily access logs.
