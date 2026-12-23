@@ -2,7 +2,7 @@
 
 ## GitHub Releases
 
-[GitHub Release](../.github/workflows/release.yml) は master の push・PR で公開前のビルドを行い、`v*` タグの push で再検証・ビルド・証明・公開を行います。タグは `v0.3.0` 形式の数字3組だけを受け付けます。通常の CI と別に起動するため、タグの対象は以下の検査が完了したコミットに限定してください。
+[GitHub Release](../.github/workflows/release.yml) は master の push・PR で公開前のビルドを行い、`v*` タグの push で再検証・ビルド・証明・公開を行います。タグは `v0.3.1` 形式の数字3組だけを受け付けます。通常の CI と別に起動するため、タグの対象は以下の検査が完了したコミットに限定してください。
 
 1. **CI** で checks、race、integration、load、linux の両アーキテクチャ、govulncheck が成功していることを確認します。integration は curl の対応機能をログに出し、HTTP/3 CONNECT は常に Go クライアントでも検査します。両試験のネットワークは Linux の名前空間内の lo のみです。上流の `11.0.0.1/32` はローカル経路で、ホストのインターフェースには割り当てません。上流に許可するのは試験中に確保したポートのみです。実バイナリの `deny_private_destinations` は有効です。
 2. **load** のジョブサマリーで 48 並列・計 5,760 件のプロトコル別 p99 と失敗数を確認します。失敗率の上限は各 0.1%、ピーク RSS は 256 MiB です。アイドル接続の期限後に接続・セッションは 0、goroutine 増加は 3 以内、FD 増加はログファイル 1 本分までとします。ヘッダー未完了の 64 接続を保持し、超過 16 件が拒否される間も別 IP の HTTP 要求が 1 秒以内に成功することを検査します。この値は同一ランナー内の回帰試験用です。実運用の収容数は別途計測してください。
@@ -10,7 +10,7 @@
 
 [配布用ビルド](../packaging/build-release.sh) は Ubuntu 24.04 の x64 と Arm64 ランナーで各ネイティブ版を作ります。`ubuntu-24.04-arm` が利用できない場合は、組織のランナー設定または同等の Arm64 ランナーを用意してから公開してください。両形式で展開後の `kproxy version` を検査します。GitHub 用 .deb は `pkg.kproxy.github` ビルドプロファイルで setup-go の最新安定版を使い、dpkg 管理外の Go に Debian のソースパッケージ名を付けません。通常の PPA では従来どおり Ubuntu パッケージの Go を使い、`Static-Built-Using` にそのソースと版を記録します。
 
-GitHub の .deb は系列を分けず、最初の Debian リビジョンを `0.3.0-1` とします。PPA は系列ごとに別のソースを登録するため `0.3.0-0ppa1~noble1` のように系列名を含めます。同じ upstream 版では `-1` の方が新しい扱いになるため、GitHub 版から同じ版の PPA に自動で切り替わることはありません。
+GitHub の .deb は系列を分けず、最初の Debian リビジョンを `0.3.1-1` とします。PPA は系列ごとに別のソースを登録するため `0.3.1-0ppa1~noble1` のように系列名を含めます。同じ upstream 版では `-1` の方が新しい扱いになるため、GitHub 版から同じ版の PPA に自動で切り替わることはありません。
 
 タグ後は自動発行の `GITHUB_TOKEN` と OIDC で 5 ファイルにビルド証明を付け、同一の Actions 成果物から正式公開します。追加の secret は不要です。公開後に [README の検証・導入手順](../README.md) で、`gh attestation verify` のリポジトリ、ワークフロー、タグと SHA-256 を照合してください。PPA は別ワークフローです。未設定時は configuration の notice と upload のスキップを確認します。
 
@@ -21,7 +21,7 @@ PPA は公開準備中です。`ppa:OWNER/kproxy` の `OWNER` と PPA 名は例�
 ## 配布の流れ
 
 1. PR と push のたびに [Ubuntu package](../.github/workflows/deb.yml) が Ubuntu ランナーの系列向けに署名なしのソースパッケージを作ります。`.dsc` を展開してバイナリをビルドし、lintian、インストール、サービスの状態、削除時のログ保全を検査します。
-2. リリース担当者が検証済みのコミットに `v0.3.0` 形式のタグを付けて push すると、[Release Ubuntu PPA](../.github/workflows/release-ppa.yml) が全系列のソースを作成します。タグのワークフローと通常の CI は独立して動くため、タグを付ける前に対象コミットの CI 結果を確認してください。
+2. リリース担当者が検証済みのコミットに `v0.3.1` 形式のタグを付けて push すると、[Release Ubuntu PPA](../.github/workflows/release-ppa.yml) が全系列のソースを作成します。タグのワークフローと通常の CI は独立して動くため、タグを付ける前に対象コミットの CI 結果を確認してください。
 3. GitHub Actions は一時的な `GNUPGHOME` で各系列の `.dsc`、`.buildinfo`、`_source.changes` を `debsign` で署名し、すべての署名が済んでから `dput` で送信します。終了時にエージェントを停止して鍵ディレクトリを削除します。
 4. Launchpad が署名と権限を検査し、系列・アーキテクチャごとにソースから `.deb` をビルドして公開します。送信成功後も、受理メール、PPA の **View package details**、ビルドログと **Published** 表示を確認します。
 
@@ -65,11 +65,11 @@ PPA は公開準備中です。`ppa:OWNER/kproxy` の `OWNER` と PPA 名は例�
 公開時は README の宛先を確定し、`debian/changelog` の先頭を今回の変更内容と日付に更新します。バージョンは数字3組に限定します。例として検証済みのコミットで次を実行します。
 
 ```sh
-git tag -s v0.3.0 -m 'kproxy 0.3.0'
-git push origin refs/tags/v0.3.0
+git tag -s v0.3.1 -m 'kproxy 0.3.1'
+git push origin refs/tags/v0.3.1
 ```
 
-タグの署名には通常の Git 署名設定を使います。Noble 向けの最初のソース版は `0.3.0-0ppa1~noble1`、インストール後の表示は `kproxy 0.3.0` です。公開後は新しい Ubuntu 環境で [README の apt 手順](../README.md) を試し、`apt-cache policy kproxy` と `kproxy version` を照合してください。
+タグの署名には通常の Git 署名設定を使います。Noble 向けの最初のソース版は `0.3.1-0ppa1~noble1`、インストール後の表示は `kproxy 0.3.1` です。公開後は新しい Ubuntu 環境で [README の apt 手順](../README.md) を試し、`apt-cache policy kproxy` と `kproxy version` を照合してください。
 
 ## Ubuntu でのローカル検証
 
@@ -88,9 +88,9 @@ apt-cache policy golang-1.27-go
 sudo apt-get install -y build-essential debhelper golang-1.27-go lintian man-db tzdata
 export PATH="/usr/lib/go-1.27/bin:$PATH"
 go version
-bash packaging/ppa/build-source.sh 0.3.0 "$VERSION_CODENAME"
+bash packaging/ppa/build-source.sh 0.3.1 "$VERSION_CODENAME"
 cd dist/ppa
-base="kproxy_0.3.0-0ppa1~${VERSION_CODENAME}1"
+base="kproxy_0.3.1-0ppa1~${VERSION_CODENAME}1"
 arch=$(dpkg --print-architecture)
 dpkg-source -x "$base.dsc" source
 (cd source && dpkg-buildpackage -b -us -uc)
@@ -103,9 +103,9 @@ test "$(systemctl is-active kproxy)" = inactive
 sudo -u kproxy kproxy logs verify -config /etc/kproxy/config.yaml
 ```
 
-ソース準備時に `git archive` から一時展開し、`go mod vendor` で依存を取得します。全系列で同一の `kproxy_0.3.0.orig.tar.gz` に `vendor/` を含め、`debian/` は系列別に分けます。依存の更新時には `vendor/modules.txt` と各 LICENSE・NOTICE を照合し、`debian/copyright` を更新してください。バイナリビルドとテストは `GOPROXY=off`、`GOTOOLCHAIN=local`、`-mod=vendor` で実行します。lintian の override はありません。
+ソース準備時に `git archive` から一時展開し、`go mod vendor` で依存を取得します。全系列で同一の `kproxy_0.3.1.orig.tar.gz` に `vendor/` を含め、`debian/` は系列別に分けます。依存の更新時には `vendor/modules.txt` と各 LICENSE・NOTICE を照合し、`debian/copyright` を更新してください。バイナリビルドとテストは `GOPROXY=off`、`GOTOOLCHAIN=local`、`-mod=vendor` で実行します。lintian の override はありません。
 
-系列を省略すると全系列、`--ref v0.3.0` で特定のタグ、`--revision 2` で `0ppa2` を指定できます。手動で署名する場合だけ `devscripts` と `gnupg` を導入して `--keyid "$FINGERPRINT"` を追加します。さらに `dput` を導入して `--upload "$LAUNCHPAD_PPA"` を明示した場合に送信します。受理済みの版は再利用できません。同一 upstream 版での再送では元の orig と SHA-256 が一致することを確認し、異なる場合は upstream 版を上げてください。
+系列を省略すると全系列、`--ref v0.3.1` で特定のタグ、`--revision 2` で `0ppa2` を指定できます。手動で署名する場合だけ `devscripts` と `gnupg` を導入して `--keyid "$FINGERPRINT"` を追加します。さらに `dput` を導入して `--upload "$LAUNCHPAD_PPA"` を明示した場合に送信します。受理済みの版は再利用できません。同一 upstream 版での再送では元の orig と SHA-256 が一致することを確認し、異なる場合は upstream 版を上げてください。
 
 ## サービスと証跡
 

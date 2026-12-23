@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-24
+
 ### Security
 
 - HTTP 転送の接続プールを利用者からの TCP・QUIC 接続ごとに分け、異なる接続間で接続先のソケットを共有しないようにしました。
@@ -56,7 +58,8 @@
 - クライアント側が先に終了したトンネルは、双方向にデータを中継していれば `OK`、片方向でも中継量が 0 バイトなら `CLIENT_CLOSED` と記録するようにしました。TLS の終了通知が届くタイミングで判定が変わる問題を修正しました。
 - SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
-[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/KuronekoServer/http-proxy-public/releases/tag/v0.1.0

@@ -1,3 +1,11 @@
+kproxy (0.3.1-0ppa1) UNRELEASED; urgency=high
+
+  * Bound access log growth and add a daily log limit per client.
+  * Keep upstream connections within one client connection.
+  * Reduce receive buffers, cap automatic bans and harden the systemd unit.
+
+ -- KuronekoServer <mirrors@krnk.org>  Thu, 24 Dec 2026 14:00:00 +0900
+
 kproxy (0.3.0-0ppa1) UNRELEASED; urgency=medium
 
   * Redesign the information page and support Japanese and English.
