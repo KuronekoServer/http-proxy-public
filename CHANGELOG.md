@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- `log.compress` を追加し、確定済みの日次アクセスログを gzip で圧縮できるようにしました。
+
+### Changed
+
+- コンテナイメージを Go 1.27.5 でビルドし、CI で検証するようにしました。
+
 ## [0.1.0] - 2026-12-23
 
 ### Added
@@ -21,5 +31,6 @@
 - クライアント側が先に終了したトンネルは、双方向にデータを中継していれば `OK`、片方向でも中継量が 0 バイトなら `CLIENT_CLOSED` と記録するようにしました。TLS の終了通知が届くタイミングで判定が変わる問題を修正しました。
 - SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
-[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/KuronekoServer/http-proxy-public/releases/tag/v0.1.0

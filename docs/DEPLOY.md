@@ -1,4 +1,4 @@
-# kproxy v0.1.0 公開運用手順
+# kproxy v0.2.0 公開運用手順
 
 Ubuntu 24.04 LTS の専用サーバーを使う例です。一般利用者に HTTPS プロキシを 8443/TCP、HTTP/3 プロキシを 8443/UDP で公開します。管理画面は 127.0.0.1:9090 に置き、SSH でアクセスします。コマンドは Bash 用です。例のホスト名、メールアドレス、利用方針の URL、検証端末の IP は実際の値に置き換えてください。
 
@@ -11,7 +11,7 @@ Ubuntu 24.04 LTS の専用サーバーを使う例です。一般利用者に HT
 
 ```bash
 sudo apt update
-sudo apt install ca-certificates curl dnsutils openssl
+sudo apt install ca-certificates curl bind9-dnsutils openssl
 proxy_host=proxy.example.com
 dig +short A "$proxy_host"
 dig +short AAAA "$proxy_host"
@@ -29,7 +29,7 @@ ip -br address
 
 ## 3. GitHub Release からインストール
 
-以下の手順で [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から `v0.1.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
+以下の手順で [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から `v0.2.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
 
 `gh attestation verify` を備えた最新版の GitHub CLI を導入し、一般ユーザーで GitHub に認証します。ディストリビューションの `gh` が古い場合は公式 Linux インストール手順を使います。SHA-256 でダウンロード内容を照合し、ビルド証明で配布元リポジトリ、ワークフロー、タグを照合します。両方の検証に成功してからインストールします。[GitHub CLI の Linux インストール](https://github.com/cli/cli/blob/trunk/docs/install_linux.md#debian) · [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)
 
@@ -39,7 +39,7 @@ gh auth status || gh auth login --hostname github.com --web
 (
   set -euo pipefail
   repo=KuronekoServer/http-proxy-public
-  ver=0.1.0
+  ver=0.2.0
   format=deb                   # tar.gz を使う場合は tar
   case "$(dpkg --print-architecture)" in
     amd64) arch=amd64 ;;
@@ -180,6 +180,7 @@ autoban:
 log:
   dir: /var/log/kproxy
   retention_days: 180
+  compress: true
   hash_chain: true
   strip_query: true
   log_user_agent: false
@@ -201,7 +202,10 @@ dashboard:
 - **ACL**。通常の HTTP 転送、HTTP CONNECT、SOCKS5 はそれぞれの許可ポートを使います。CONNECT は 443 に限定し、SMTP などを許可リストに入れません。ポート制限はトンネル内のプロトコルまで識別しません。`deny_private_destinations` はローカル・プライベート・特殊用途宛先を防ぎます。社内で使う公開アドレスなどは `deny_dest_cidrs` に、悪用が確認された接続元は `deny_client_cidrs` に追加します。`deny_domains` はサブドメインにも適用され、追加ファイルを使う場合は `deny_domains_file: /etc/kproxy/deny-domains.txt` のように絶対パスを指定し、1行1ドメインで管理します。宛先 IP の直接指定にも対処が必要な場合は IP の拒否リストと併用します。
 - **自動 BAN**。この例では1分の集計窓で100回の対象違反がある利用元を1時間 BAN します。IPv6 は設定のプレフィックス単位です。広い NAT や IPv6 範囲を免除すると、利用者単位の制限も外れるため、`exempt_cidrs` は空のまま始めます。自動・手動 BAN は同じ状態ファイルに保存されます。
 - **ログ**。180日は設定例の初期値です。公開する保存期間と容量の見積もりに合わせます。`0` はアクセスログの自動削除を無効にします。URL クエリを削り、User-Agent を記録しない構成で始めます。日次アクセスログをハッシュ付きで残し、管理監査ログは別途保管します。
+- **ログの圧縮**。`log.compress` の既定値は `false` です。この例では `true` にして、最新日を除く確定済みの JSONL を gzip で圧縮します。起動時に残っていた分も順次圧縮します。マニフェストは圧縮前の内容を照合するためにそのまま残します。無効に戻しても圧縮済みのログを読み取れ、保存期間を過ぎると両形式とも削除されます。[圧縮と検証の手順](LOGGING.md#日次ファイルの圧縮)
 - **管理画面**。HTTP Basic 認証とループバックの接続元 ACL を設定します。平文 HTTP はサーバー内のループバックだけで使い、管理端末との間は SSH で暗号化します。設定や拒否リストの変更は `sudo systemctl restart kproxy` で反映します。
+
+合成データでの測定では、アクセスログは1件約650バイトで、gzip 圧縮後は約5分の1でした。1日10万件を365日分保存する場合、圧縮分だけで約4.7 GB が目安です。これは概算なので、試験運用で測った件数・日次容量・圧縮率に置き換え、最新日の未圧縮分、圧縮中の一時ファイル、OS や監査ログの分も確保します。ディスクが満杯でアクセスログを書けなくなると、kproxy は新規受付を停止します。
 
 ## 5. Let's Encrypt 証明書
 
@@ -468,7 +472,7 @@ chronyc tracking
 
 ### 日次コピーと保管
 
-ログを確定した時点の JSONL と `.sha256` を毎日、別ホストへ転送します。日付が変わってから最初の記録を処理する際のローテーション、または正常停止でマニフェストが作られます。当日ファイルは同日再起動で追記されることがあるため、日次コピーでは当日分と最新ファイルを除きます。日次の外形試験で新しい日の記録を作り、前日の通信があったのに保管先にペアが届かない場合は通知します。
+確定日ごとに `.jsonl` と `.jsonl.gz` のどちらか一方と、対応する `.jsonl.sha256` を毎日、別ホストへ転送します。両形式がある日は kproxy と同じく未圧縮分を優先します。日付が変わってから最初の記録を処理する際のローテーション、または正常停止でマニフェストが作られます。同日再起動で追記されることがあるため、当日分と最新ファイルを除きます。日次の外形試験で新しい日の記録を作り、前日の通信があったのに保管先にペアが届かない場合は通知します。圧縮によるファイルの切替と転送が重なってコピーに失敗したら、切替後に再実行します。
 
 下の例では、保存先の管理者が `log-receiver` の SSH アカウントと書き込み可能な受け入れ用ディレクトリ `/srv/kproxy-incoming/proxy-01/` を作ります。保存先では受け入れアカウントから確定済みの保管先への上書き・削除を禁止し、別アカウントにより検証済みのペアを追記専用または保持ロック付きの保管先へ格納します。
 
@@ -490,15 +494,21 @@ umask 077
 export LC_ALL=C
 shopt -s nullglob
 cd /var/log/kproxy
-logs=(access-????????.jsonl)
-(( ${#logs[@]} > 1 )) || exit 0
+declare -A days=()
+latest=
+for path in access-????????.jsonl access-????????.jsonl.gz; do
+  file=${path%.gz}
+  days["$file"]=1
+  if [[ $file > $latest ]]; then latest=$file; fi
+done
 today="access-$(TZ=Asia/Tokyo date +%Y%m%d).jsonl"
-latest=${logs[-1]}
 files=()
-for file in "${logs[@]}"; do
+for file in "${!days[@]}"; do
   [[ $file < $today && $file < $latest ]] || continue
   [[ -f $file.sha256 ]] || { echo "manifest missing: $file" >&2; exit 1; }
-  files+=("$file" "$file.sha256")
+  path=$file
+  [[ -f $path ]] || path=$file.gz
+  files+=("$path" "$file.sha256")
 done
 (( ${#files[@]} > 0 )) || exit 0
 rsync -rt -e 'ssh -i /root/.ssh/kproxy-log-copy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes' -- "${files[@]}" \
@@ -538,7 +548,10 @@ sudo -u kproxy kproxy logs search -config /etc/kproxy/config.yaml \
   day=20261222
   case_dir=$(mktemp -d /var/tmp/kproxy-case.XXXXXXXX)
   mkdir "$case_dir/records"
-  cp -- "$archive/access-$day.jsonl" "$archive/access-$day.jsonl.sha256" "$case_dir/records/"
+  file="$archive/access-$day.jsonl"
+  path=$file
+  [[ -f $path ]] || path=$file.gz
+  cp -- "$path" "$file.sha256" "$case_dir/records/"
   # ログの場所と照会時刻の基準だけを指定した、保全用の設定
   cat >"$case_dir/config.yaml" <<EOF
 server:

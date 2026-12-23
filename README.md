@@ -10,7 +10,7 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.1.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.2.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
@@ -19,7 +19,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 ```bash
 set -euo pipefail
 repo=KuronekoServer/http-proxy-public
-ver=0.1.0
+ver=0.2.0
 format=tar
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -85,7 +85,7 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.1.0 の配布版では `kproxy 0.1.0` を表示します。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.2.0 の配布版では `kproxy 0.2.0` を表示します。
 
 ```sh
 go build -trimpath -o kproxy ./cmd/kproxy
@@ -129,7 +129,7 @@ SOCKS5 は CONNECT のみを受け付けます。HTTP/3 の CONNECT-UDP、拡張
 | `listen`、`tls` | プロトコルごとの受付アドレス、PEM 証明書と秘密鍵 |
 | `limits`、`acl`、`socks5` | 接続・帯域・時間の上限、利用元と宛先の許可・拒否範囲 |
 | `autoban` | 自動 BAN のしきい値、期間、免除対象。自動と手動の BAN を同じ状態ファイルに保存 |
-| `log` | ログの保存先、保管期間、ハッシュ、URL と User-Agent の記録範囲 |
+| `log` | ログの保存先、保管期間、圧縮、ハッシュ、URL と User-Agent の記録範囲 |
 | `dashboard` | 管理リスナー、管理者の資格情報、接続元許可リスト |
 
 TLS ハンドシェイクの際に、前回の確認から1分を超えていれば証明書ファイルの更新時刻を確認します。更新を検出すると、証明書と秘密鍵を再読込します。その他の設定は再起動で反映します。
@@ -147,7 +147,7 @@ TLS ハンドシェイクの際に、前回の確認から1分を超えていれ
 | `acl … src`、`acl … dst`、`acl … dstdomain` と `http_access` | `acl.allow_client_cidrs`、`acl.deny_client_cidrs`、`acl.deny_dest_cidrs`、`acl.deny_domains` | 利用元と接続先のアクセス制御 |
 | `request_header_max_size` | `limits.max_header_bytes` | ヘッダーのサイズ上限 |
 | `strip_query_terms` | `log.strip_query` | URL クエリをログから除外 |
-| `access_log` | `log.dir`、`log.retention_days`、`log.hash_chain` | 日次 JSONL の保存と保全 |
+| `access_log` | `log.dir`、`log.retention_days`、`log.compress`、`log.hash_chain` | 日次 JSONL の保存・圧縮と保全 |
 
 ### 管理画面を開く
 

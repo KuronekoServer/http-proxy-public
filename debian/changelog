@@ -1,3 +1,10 @@
+kproxy (0.2.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Add optional gzip compression for finalized daily access logs.
+  * Build the container image with Go 1.27.5 and check it in CI.
+
+ -- KuronekoServer <mirrors@krnk.org>  Thu, 24 Dec 2026 12:00:00 +0900
+
 kproxy (0.1.0-0ppa1) UNRELEASED; urgency=medium
 
   * Initial Ubuntu PPA release.
