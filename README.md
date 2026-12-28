@@ -19,7 +19,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 ```bash
 set -euo pipefail
 repo=KuronekoServer/http-proxy-public
-ver=0.4.0
+ver=0.5.0
 format=tar
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -77,11 +77,11 @@ sudoedit /etc/kproxy/config.yaml
 
 ## aptでインストール (Ubuntu PPA)
 
-PPA は公開準備中です。公開後、`OWNER` を実際の Launchpad アカウント名またはチーム名に置き換えてください。PPA 名が異なる場合は `kproxy` の部分も変更します。
+[Launchpad の PPA](https://launchpad.net/~kuronekoserver/+archive/ubuntu/kproxy) から Ubuntu 22.04・24.04・26.04・26.10（amd64・arm64）向けに配布します。
 
 ```sh
 sudo apt install software-properties-common
-sudo add-apt-repository ppa:OWNER/kproxy
+sudo add-apt-repository ppa:kuronekoserver/kproxy
 sudo apt update
 sudo apt install kproxy
 sudoedit /etc/kproxy/config.yaml
@@ -98,7 +98,7 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.4.0 の配布版では `kproxy 0.4.0` を表示します。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.5.0 の配布版では `kproxy 0.5.0` を表示します。
 
 ```sh
 go build -trimpath -o kproxy ./cmd/kproxy

@@ -67,5 +67,5 @@ getent passwd kproxy >/dev/null || useradd -r -g kproxy -d /var/lib/kproxy -M -s
 %dir %attr(0750,kproxy,kproxy) %{_localstatedir}/log/kproxy
 
 %changelog
-* Mon Dec 28 2026 KuronekoServer <mirrors@krnk.org> - 0.4.0-1
+* Tue Dec 29 2026 KuronekoServer <mirrors@krnk.org> - 0.5.0-1
 - Initial RPM package for Enterprise Linux 9 and 10.
