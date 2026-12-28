@@ -29,13 +29,16 @@ type session struct {
 	limiter *guard.Bandwidth
 }
 
-func (s *Server) begin(parent context.Context, ci *connection, proto, method, target string, tunnel bool) *session {
-	now := time.Now()
-	proto = strings.Clone(proto) // net/http may slice the entire request line.
-	rec := &accesslog.Record{StartTime: now, ConnID: ci.id, Listener: ci.name, Proto: proto, Method: method,
+func (ci *connection) record(proto, method, target string) *accesslog.Record {
+	return &accesslog.Record{StartTime: time.Now(), ConnID: ci.id, Listener: ci.name, Proto: proto, Method: method,
 		ClientIP: ci.client.Addr().String(), ClientPort: int(ci.client.Port()), LocalIP: ci.local.Addr().String(), LocalPort: int(ci.local.Port()),
 		URL: accesslog.BoundTarget(target), Result: string(guard.Success)}
-	a := &stats.Session{ConnID: ci.id, Listener: ci.name, Proto: proto, Client: ci.client.String(), Target: rec.URL, Start: now, Tunnel: tunnel}
+}
+
+func (s *Server) begin(parent context.Context, ci *connection, proto, method, target string, tunnel bool) *session {
+	proto = strings.Clone(proto) // net/http may slice the entire request line.
+	rec := ci.record(proto, method, target)
+	a := &stats.Session{ConnID: ci.id, Listener: ci.name, Proto: proto, Client: ci.client.String(), Target: rec.URL, Start: rec.StartTime, Tunnel: tunnel}
 	ctx, cancel := context.WithCancel(parent)
 	x := &session{s, ci, ctx, cancel, a, rec, s.guard.Bandwidth(ci.client.Addr())}
 	s.stats.Requests.Add(1)
@@ -84,7 +87,11 @@ func (x *session) failure(r guard.Reason, err error) {
 func (x *session) finish() {
 	x.server.stats.Unregister(x.active)
 	x.cancel()
-	if reason := x.active.StopReason(); reason != "" {
+	if x.record.Result == string(guard.ConsentDenied) {
+		x.server.refuse(x.ci.name, guard.ConsentDenied, x.ci.client, x.ci.local, time.Now())
+		return
+	}
+	if reason := x.active.StopReason(); reason != "" && x.record.Result != string(guard.ConsentAccepted) {
 		x.record.Result = reason
 	}
 	x.record.EndTime = time.Now()
@@ -191,6 +198,11 @@ func (x *session) relay(in io.Reader, out io.Writer, abortClient func(), backend
 					writeErr = io.ErrShortWrite
 				}
 				if writeErr != nil {
+					// The local page pipe can finish a refusal before the
+					// upload ends. Let its final reply drain to the client.
+					if writeSide == guard.UpstreamError && writeErr == io.ErrClosedPipe && x.server.cfg.Consent.Enabled && x.record.OutIP == "" {
+						return
+					}
 					ended(writeSide, writeErr)
 					closeBoth()
 					return

@@ -20,6 +20,8 @@
 /config.container.yaml
 /bans.json
 /bans.json.tmp
+/consents.json
+/consents.json.tmp
 /logs/
 /kproxy-state/
 *.test.exe

@@ -29,16 +29,29 @@ var pageHTML string
 //go:embed page.css
 var pageCSS string
 
+//go:embed consent.css
+var consentCSS string
+
+//go:embed consent.js
+var consentJS string
+
 var (
 	page = template.Must(template.New("page").Parse(pageHTML))
 	// HTML normalizes line endings before the browser hashes inline CSS.
-	pageStyle = strings.ReplaceAll(strings.ReplaceAll(pageCSS, "\r\n", "\n"), "\r", "\n")
-	pageCSP   = func() string {
-		hash := sha256.Sum256([]byte(pageStyle))
-		return "default-src 'none'; style-src 'sha256-" + base64.StdEncoding.EncodeToString(hash[:]) +
-			"'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-	}()
+	newlines      = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+	pageStyle     = newlines.Replace(pageCSS)
+	consentStyle  = pageStyle + newlines.Replace(consentCSS)
+	consentScript = newlines.Replace(consentJS)
+	pageCSP       = "default-src 'none'; style-src " + cspHash(pageStyle) +
+		"; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+	consentCSP = "default-src 'none'; style-src " + cspHash(consentStyle) + "; script-src " + cspHash(consentScript) +
+		"; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
+
+func cspHash(source string) string {
+	hash := sha256.Sum256([]byte(source))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(hash[:]) + "'"
+}
 
 type pageText struct{ ja, en string }
 
@@ -146,8 +159,26 @@ type pageData struct {
 	English, RecommendEncryption     bool
 	Listeners                        []pageListener
 	RetentionDays                    int
+	LogUserAgent                     bool
 	When                             time.Time
 	Version                          string
+	ConsentURL, Challenge, Duration  string
+	Difficulty                       int
+	Until                            time.Time
+	Script                           template.JS
+}
+
+func durationText(d time.Duration) pageText {
+	n, unit := int64(d/time.Second), pageText{"秒", "second"}
+	if d%time.Hour == 0 {
+		n, unit = int64(d/time.Hour), pageText{"時間", "hour"}
+	} else if d%time.Minute == 0 {
+		n, unit = int64(d/time.Minute), pageText{"分", "minute"}
+	}
+	if n != 1 {
+		unit.en += "s"
+	}
+	return pageText{fmt.Sprintf("%d %s", n, unit.ja), fmt.Sprintf("%d %s", n, unit.en)}
 }
 
 // Only fixed categories may reach the public page, never an operator's note.
@@ -173,7 +204,7 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 	s := x.server
 	cfg := s.cfg.Server
 	lang := ""
-	if code == http.StatusOK {
+	if reason == guard.OK {
 		lang = r.URL.Query().Get("lang")
 	}
 	if lang != "en" && lang != "ja" {
@@ -192,17 +223,28 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 			w.Header().Set("Retry-After", ban.Expires.UTC().Format(http.TimeFormat))
 		}
 	}
-	x.record.Status = code
-	w.WriteHeader(code)
-	if r.Method == http.MethodHead {
-		return
-	}
 	data := pageData{Server: cfg, Style: template.CSS(pageStyle), Lang: lang, English: lang == "en",
 		Name: cfg.ServiceName, Contact: "mailto:" + url.PathEscape(cfg.AbuseContact)}
 	if data.Name == "" {
 		data.Name = (pageText{"公開プロキシ", "Public proxy"}).In(data.English)
 	}
-	if code == http.StatusOK {
+	if reason == guard.OK {
+		if s.cfg.Consent.Enabled {
+			client := x.ci.client.Addr()
+			until, ok := s.guard.Consent(client)
+			if !ok || code == http.StatusBadRequest {
+				data.Client = client.String()
+				data.Challenge = s.challenge(client, time.Now())
+				data.Difficulty = s.cfg.Consent.Difficulty
+				data.Duration = durationText(s.cfg.Consent.Duration.Duration).In(data.English)
+				data.Message = msg.In(data.English)
+				data.Script = template.JS(consentScript)
+				data.Style = template.CSS(consentStyle)
+				w.Header().Set("Content-Security-Policy", consentCSP)
+			} else {
+				data.Until = until.In(s.loc)
+			}
+		}
 		data.Description = cfg.ServiceDescription
 		if data.Description == "" {
 			data.Description = (pageText{"このサーバーは公開プロキシです。不正利用を禁止しています。", "This server is a public proxy. Abuse is prohibited."}).In(data.English)
@@ -212,6 +254,7 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 			data.RecommendEncryption = data.Listeners[0].Encrypted && !data.Listeners[n-1].Encrypted
 		}
 		data.RetentionDays = s.cfg.Log.RetentionDays
+		data.LogUserAgent = s.cfg.Log.LogUserAgent
 		data.When = time.Now().In(s.loc)
 		if !cfg.SuppressVersion {
 			data.Version = version.Version
@@ -227,13 +270,32 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 		if reason == guard.LogQuota {
 			title = pageText{"アクセスログの上限超過", "Daily access log limit reached"}
 		}
+		if reason == guard.ConsentDenied {
+			scheme := "http"
+			if s.cert != nil {
+				scheme = "https"
+			}
+			data.ConsentURL = scheme + "://" + cfg.VisibleHostname + "/"
+			title = pageText{"利用には同意が必要です", "Agreement required"}
+			if code == http.StatusFound {
+				w.Header().Set("Location", data.ConsentURL)
+			}
+		}
 		data.Status = fmt.Sprintf("%d %s", code, title.In(data.English))
 		data.Message, data.Code, data.Client = msg.In(data.English), reason, x.record.ClientIP
 	}
-	_ = page.Execute(w, data)
+	x.record.Status = code
+	w.WriteHeader(code)
+	if r.Method != http.MethodHead {
+		_ = page.Execute(w, data)
+	}
 }
 
 func (x *session) info(w http.ResponseWriter, r *http.Request) {
+	if x.server.cfg.Consent.Enabled && r.Method == http.MethodPost && r.URL.Path == "/consent" {
+		x.consent(w, r)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		x.reject(w, r, guard.MethodDenied, nil)
 		return
@@ -254,6 +316,14 @@ func (s *Server) proxyStatus(w http.ResponseWriter, kind string, reason guard.Re
 	w.Header().Set("Proxy-Status", fmt.Sprintf("%q; error=%s; details=%q", s.cfg.Server.VisibleHostname, kind, reason))
 }
 
+// Take people to the consent page. Programs that fetch data over plain HTTP
+// must get an error, not a page in place of their file. CONNECT has no such
+// option: browsers ignore its reply.
+func wantsConsentPage(r *http.Request) bool {
+	return r.Method == http.MethodGet &&
+		strings.Contains(strings.ToLower(strings.Join(r.Header.Values("Accept"), ",")), "text/html")
+}
+
 func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Reason, err error) {
 	x.failure(reason, err)
 	status, kind := 403, "http_request_denied"
@@ -261,6 +331,10 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 	switch reason {
 	case guard.BadRequest:
 		status, kind, msg = 400, "http_request_error", pageText{"リクエストの形式が正しくありません。", "The request format is invalid."}
+	case guard.ConsentDenied:
+		if wantsConsentPage(r) {
+			status = http.StatusFound
+		}
 	case guard.DestIPDenied:
 		kind = "destination_ip_prohibited"
 	case guard.SelfDenied:
@@ -282,7 +356,7 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 	}
 	banned := reason == guard.Banned || x.server.guard.IsBanned(x.ci.client.Addr())
 	drop := banned || reason == guard.ReqRateLimited || reason == guard.LogQuota
-	if r.ProtoMajor == 1 && (drop || r.ContentLength != 0) {
+	if r.ProtoMajor == 1 && (drop || reason == guard.ConsentDenied || r.ContentLength != 0) {
 		w.Header().Set("Connection", "close")
 		r.Close = true
 	}

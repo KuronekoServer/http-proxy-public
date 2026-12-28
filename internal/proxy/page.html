@@ -17,7 +17,12 @@
 <dt>{{if .English}}Block ends{{else}}解除予定{{end}}</dt>
 <dd>{{if .When.IsZero}}{{if .English}}No end date{{else}}期限なし{{end}}{{else}}<time datetime="{{.When.Format `2006-01-02T15:04:05Z07:00`}}">{{.When.Format `2006-01-02 15:04:05 MST (-0700)`}}</time>{{end}}</dd>
 {{else}}
+{{if .ConsentURL}}
+<p>{{if .English}}To use this proxy, open the page below and agree to {{template "agreement-names" .}}.{{else}}このプロキシを利用するには、次のページを開き、{{template "agreement-names" .}}に同意してください。{{end}}</p>
+<p><a href="{{.ConsentURL}}">{{.ConsentURL}}</a></p>
+{{else}}
 <p>{{.Message}}</p>
+{{end}}
 <dl>
 {{end}}
 <dt>{{if .English}}Error code{{else}}エラーコード{{end}}</dt><dd><code>{{.Code}}</code></dd>
@@ -30,7 +35,37 @@
 <header>
 <h1>{{.Name}}</h1>
 <p>{{.Description}}</p>
+{{if not .Until.IsZero}}<p>{{if .English}}Consented until{{else}}同意の有効期限{{end}} <time datetime="{{.Until.Format `2006-01-02T15:04:05Z07:00`}}">{{.Until.Format `2006-01-02 15:04:05 MST (-0700)`}}</time></p>{{end}}
 </header>
+{{if .Challenge}}
+<section>
+<h2>{{if .English}}Before you start{{else}}ご利用の前に{{end}}</h2>
+<dl>
+{{if .English}}
+<dt>Prohibited</dt><dd>Attacks, network scanning, guessing login credentials, spam and any other illegal activity</dd>
+<dt>Logged</dt><dd>Connection details, including the date and time, your IP address{{if .LogUserAgent}}, your User-Agent{{end}} and the destination. {{if gt .RetentionDays 0}}Normally kept for {{.RetentionDays}} {{if eq .RetentionDays 1}}day{{else}}days{{end}}.{{else}}Not deleted automatically.{{end}}</dd>
+<dt>Your IP address</dt><dd><code>{{.Client}}</code></dd>
+<dt>Agreement lasts</dt><dd>{{.Duration}}, for everyone sharing this IP address</dd>
+{{else}}
+<dt>禁止事項</dt><dd>攻撃、スキャン、パスワードを推測してログインを試みる行為、迷惑メールの送信、その他の違法行為</dd>
+<dt>記録する情報</dt><dd>接続の日時、接続元の IP アドレス、接続先{{if .LogUserAgent}}、User-Agent {{end}}など。{{if gt .RetentionDays 0}}原則 {{.RetentionDays}} 日間保存します。{{else}}自動では削除しません。{{end}}</dd>
+<dt>IP アドレス</dt><dd><code>{{.Client}}</code></dd>
+<dt>同意の有効期間</dt><dd>{{.Duration}}。この IP アドレスを使う全員に適用されます。</dd>
+{{end}}
+</dl>
+<p>{{if .English}}Open this page with the proxy already configured. IPv4 and IPv6 are registered separately.{{else}}プロキシを設定した状態でこのページを開いてください。IPv4 と IPv6 は別々に登録します。{{end}}</p>
+<form method="post" action="/consent" data-difficulty="{{.Difficulty}}">
+<input type="hidden" name="challenge" value="{{.Challenge}}">
+<input type="hidden" name="counter">
+<p>{{if .English}}You may use this proxy only if you agree to {{template "agreement" .}}.{{else}}このプロキシは、{{template "agreement" .}}に同意した方だけが利用できます。{{end}}</p>
+<label><input type="checkbox" name="agree" value="yes" required> <span>{{if .English}}I have read and agree to {{template "agreement-names" .}}.{{else}}{{template "agreement-names" .}}を読み、同意します{{end}}</span></label>
+<button type="submit">{{if .English}}Agree and start{{else}}同意して利用を開始{{end}}</button>
+<p role="status" aria-live="polite">{{.Message}}</p>
+<noscript>{{if .English}}Enable JavaScript to confirm your agreement.{{else}}同意するには JavaScript を有効にしてください。{{end}}</noscript>
+</form>
+<script>{{.Script}}</script>
+</section>
+{{else}}
 {{if .Listeners}}
 <section>
 <h2>{{if .English}}How to connect{{else}}接続方法{{end}}</h2>
@@ -65,16 +100,17 @@
 </section>
 <section>
 <h2>{{if .English}}Report abuse{{else}}不正利用の通報{{end}}</h2>
-{{if .OperatorName}}<dl>
-<dt>{{if .English}}Operator{{else}}運営者{{end}}</dt><dd>{{.OperatorName}}</dd>
-</dl>{{end}}
-<p><a href="{{.Contact}}">{{.AbuseContact}}</a></p>
+<dl>
+{{if .OperatorName}}<dt>{{if .English}}Operator{{else}}運営者{{end}}</dt><dd>{{.OperatorName}}</dd>{{end}}
+<dt>{{if .English}}Contact{{else}}連絡先{{end}}</dt><dd><a href="{{.Contact}}">{{.AbuseContact}}</a></dd>
+</dl>
 {{if .English}}
 <p>Include the date and time with time zone, the source IP address and port shown in your logs, and the destination.</p>
 {{else}}
 <p>日時（タイムゾーンを含む）、お手元のログに記録された送信元 IP アドレスとポート、および接続先をお知らせください。</p>
 {{end}}
 </section>
+{{end}}
 {{end}}
 </main>
 {{if not .Status}}
@@ -85,6 +121,20 @@
 {{end}}
 </body>
 </html>
+{{define "agreement" -}}
+{{$terms := or .TermsURL .PolicyURL -}}
+{{if $terms}}<a href="{{$terms}}" target="_blank" rel="noopener">{{if .English}}the Terms of Service{{else}}利用規約{{end}}</a>{{end -}}
+{{if and $terms .PrivacyURL}}{{if .English}} and {{else}}と{{end}}{{end -}}
+{{if .PrivacyURL}}<a href="{{.PrivacyURL}}" target="_blank" rel="noopener">{{if .English}}the Privacy Policy{{else}}プライバシーポリシー{{end}}</a>{{end -}}
+{{if not (or $terms .PrivacyURL)}}{{if .English}}the rules above{{else}}上記の内容{{end}}{{end -}}
+{{end}}
+{{define "agreement-names" -}}
+{{$terms := or .TermsURL .PolicyURL -}}
+{{if $terms}}{{if .English}}the Terms of Service{{else}}利用規約{{end}}{{end -}}
+{{if and $terms .PrivacyURL}}{{if .English}} and {{else}}と{{end}}{{end -}}
+{{if .PrivacyURL}}{{if .English}}the Privacy Policy{{else}}プライバシーポリシー{{end}}{{end -}}
+{{if not (or $terms .PrivacyURL)}}{{if .English}}the rules above{{else}}上記の内容{{end}}{{end -}}
+{{end}}
 {{define "legal-links" -}}
 {{$terms := or .TermsURL .PolicyURL -}}
 {{if or $terms .PrivacyURL}}<p>

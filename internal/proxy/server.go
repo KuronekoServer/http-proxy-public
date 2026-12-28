@@ -6,6 +6,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -38,6 +39,7 @@ type Dashboard struct {
 type Server struct {
 	cfg               *config.Config
 	guard             *guard.Guard
+	consentKey        [32]byte
 	stats             *stats.Stats
 	loc               *time.Location
 	dialer            *Dialer
@@ -97,6 +99,9 @@ func newServer(c *config.Config, self []netip.Addr) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: c, guard: g, stats: stats.New(), loc: c.Location(), ready: make(chan struct{}), endpoints: make(map[string][]string), grace: 10 * time.Second}
+	if c.Consent.Enabled {
+		rand.Read(s.consentKey[:])
+	}
 	if c.TLS.CertFile != "" && c.TLS.KeyFile != "" {
 		if s.cert, err = newCertReloader(c.TLS.CertFile, c.TLS.KeyFile); err != nil {
 			return nil, err
@@ -137,6 +142,7 @@ type connection struct {
 	id, name      string
 	client, local netip.AddrPort
 	close         func()
+	release       func() // idempotent TCP admission release
 	peer          func() net.Addr
 	closing       atomic.Bool
 	mu            sync.Mutex
@@ -232,7 +238,8 @@ func (l *guardedListener) Accept() (net.Conn, error) {
 			}
 			continue
 		}
-		c := &trackedConn{raw, ci, sync.OnceFunc(done)}
+		ci.release = sync.OnceFunc(done)
+		c := &trackedConn{raw, ci, ci.release}
 		return c, nil
 	}
 }
@@ -460,5 +467,5 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 	for s.active.Load() > 0 {
 		time.Sleep(time.Millisecond)
 	}
-	return errors.Join(err, s.guard.FlushBans())
+	return errors.Join(err, s.guard.FlushBans(), s.guard.FlushConsents())
 }

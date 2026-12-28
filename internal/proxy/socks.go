@@ -37,7 +37,7 @@ func socksReply(c net.Conn, code byte, bound netip.AddrPort) error {
 
 func socksCode(err error) byte {
 	switch reasonOf(err, guard.ConnectFailed) {
-	case guard.Banned, guard.PortDenied, guard.DestIPDenied, guard.SelfDenied, guard.DomainDenied, guard.DestBusy, guard.DestRateLimited:
+	case guard.Banned, guard.ConsentDenied, guard.PortDenied, guard.DestIPDenied, guard.SelfDenied, guard.DomainDenied, guard.DestBusy, guard.DestRateLimited:
 		return 2
 	case guard.DNSFailure, guard.ConnectTimeout:
 		return 4

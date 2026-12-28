@@ -1,0 +1,62 @@
+/* Added to page.css on the consent page only. */
+:root { --hover: oklch(26.9% 0 0deg); --active: oklch(37.1% 0 0deg); --disabled: oklch(55.6% 0 0deg); }
+@media (prefers-color-scheme: dark) {
+  :root { --hover: oklch(92.2% 0 0deg); --active: oklch(87% 0 0deg); --disabled: oklch(70.8% 0 0deg); }
+}
+form { margin-top: 1.5rem; padding: 1.25rem; border: 1px solid var(--text); }
+form p { margin: 0; }
+label { display: flex; gap: .625rem; margin-top: .875rem; padding-block: .25rem; cursor: pointer; }
+input[type=checkbox] {
+  appearance: none;
+  display: grid;
+  flex: none;
+  place-content: center;
+  box-sizing: border-box;
+  width: 1rem;
+  height: 1rem;
+  margin: .3rem 0 0;
+  border: 1px solid var(--text);
+  border-radius: 0;
+  background: var(--bg);
+  cursor: inherit;
+}
+input[type=checkbox]:checked { background: var(--text); }
+input[type=checkbox]:checked::before {
+  content: "";
+  width: .625rem;
+  height: .625rem;
+  background: var(--bg);
+  clip-path: polygon(14% 47%, 0 61%, 38% 95%, 100% 20%, 85% 8%, 36% 67%);
+}
+button {
+  height: 2.25rem;
+  margin-top: .875rem;
+  padding: 0 1rem;
+  border: 1px solid var(--text);
+  border-radius: 0;
+  background: var(--text);
+  color: var(--bg);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (hover: hover) {
+  button:hover { background: var(--hover); }
+}
+button:active { background: var(--active); }
+button:disabled { border-color: var(--disabled); background: var(--bg); color: var(--disabled); cursor: wait; }
+[role=status], noscript { display: block; font-size: .875rem; }
+[role=status]:not(:empty), noscript { margin-top: .75rem; }
+@media (any-pointer: coarse) {
+  button { height: 2.75rem; }
+  label { padding-block: .625rem; margin-top: .5rem; }
+}
+@media (max-width: 30rem) {
+  form { padding: 1rem; }
+  button { width: 100%; }
+}
+@media (forced-colors: active) {
+  input[type=checkbox] { appearance: auto; }
+  input[type=checkbox]::before { display: none; }
+}

@@ -28,6 +28,16 @@ func (s *Server) self(ci *connection, host string, port int) bool {
 	return err == nil && (s.guard.IsSelf(a) || (a.Unmap() == ci.local.Addr() && port == int(ci.local.Port())))
 }
 
+func (s *Server) ownSite(ci *connection, host string, port int, absolute bool) bool {
+	if !s.self(ci, host, port) {
+		return false
+	}
+	if !absolute || port == int(ci.local.Port()) || strings.EqualFold(host, normalizeHost(s.cfg.Server.VisibleHostname)) {
+		return true
+	}
+	return s.cfg.Consent.Enabled && (port == 80 || port == 443 || s.listenerPort("http", port) || s.listenerPort("https", port))
+}
+
 func (s *Server) loop(h http.Header) bool {
 	for _, line := range h.Values("Via") {
 		for item := range strings.SplitSeq(line, ",") {
@@ -77,7 +87,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if connect {
 		target = hostport
 	}
-	x := s.begin(r.Context(), ci, r.Proto, r.Method, target, connect || upgrade)
+	defPort := 80
+	if u.Scheme == "https" {
+		defPort = 443
+	}
+	if connect {
+		defPort = 0
+	}
+	host, port, err := splitTarget(hostport, defPort)
+	own := !connect && s.ownSite(ci, host, port, u.IsAbs())
+	consentPost := own && s.cfg.Consent.Enabled && r.Method == http.MethodPost && u.Path == "/consent"
+	parent := r.Context()
+	if consentPost && r.ProtoMajor == 1 {
+		// A body read timeout cancels net/http's context. Keep the write
+		// side available for the error page, still subject to session stop.
+		parent = context.WithoutCancel(parent)
+	}
+	x := s.begin(parent, ci, r.Proto, r.Method, target, connect || upgrade)
 	defer x.finish()
 	if s.cfg.Log.LogUserAgent {
 		x.record.UserAgent = r.UserAgent()
@@ -85,7 +111,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	// Bound net/http's post-handler drain of incomplete request bodies.
 	if r.ProtoMajor == 1 && r.ContentLength != 0 {
-		defer func() { _ = rc.SetReadDeadline(time.Now().Add(s.cfg.Limits.HeaderTimeout.Duration)) }()
+		defer func() {
+			if r.Close && (x.record.Result == string(guard.ConsentDenied) || consentPost) {
+				// net/http can hold an unread upload for another 500 ms
+				// after FIN. A browser may already be reconnecting.
+				_ = rc.SetReadDeadline(time.Now())
+				if ci.release != nil {
+					ci.release()
+				}
+				return
+			}
+			_ = rc.SetReadDeadline(time.Now().Add(s.cfg.Limits.HeaderTimeout.Duration))
+		}()
 	}
 	defer onCancel(x.ctx, func() {
 		if r.ProtoMajor == 1 {
@@ -97,14 +134,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = rc.SetReadDeadline(now)
 		_ = r.Body.Close()
 	})()
-	defPort := 80
-	if u.Scheme == "https" {
-		defPort = 443
-	}
-	if connect {
-		defPort = 0
-	}
-	host, port, err := splitTarget(hostport, defPort)
 	x.target(host, port)
 	// Bound fan-out across multiplexed connections independently of socket count.
 	if count > int64(s.cfg.Limits.MaxConnections) {
@@ -126,7 +155,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		x.reject(w, r, guard.SelfDenied, nil)
 		return
 	}
-	if !connect && s.self(ci, host, port) && (strings.EqualFold(host, normalizeHost(s.cfg.Server.VisibleHostname)) || port == int(ci.local.Port()) || !u.IsAbs()) {
+	if own {
+		if s.cfg.Consent.Enabled && u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https" {
+			x.reject(w, r, guard.BadRequest, nil)
+			return
+		}
 		x.info(w, r)
 		return
 	}
@@ -144,6 +177,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if upgrade && (!httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") || r.ProtoMajor != 1 || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || r.Method != "GET" || r.ContentLength != 0) {
 		x.reject(w, r, guard.MethodDenied, nil)
+		return
+	}
+	if !x.consented(host, port) {
+		x.reject(w, r, guard.ConsentDenied, nil)
 		return
 	}
 	if reason := s.guard.CheckTarget(ci.client.Addr(), host, port, guard.KindHTTP, u.Path); reason != guard.OK {

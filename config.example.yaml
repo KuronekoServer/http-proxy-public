@@ -77,6 +77,14 @@ autoban:
   state_file: bans.json # 自動・手動 BAN の保存先。空文字は再起動時にリセット
   exempt_cidrs: [] # 自動 BAN と利用者単位の制限を免除する範囲
 
+consent:
+  enabled: false # 利用前に案内ページで利用規約とプライバシーポリシーへの同意を求める
+  duration: 24h # 同じ接続元 IP（IPv6 は ipv6_prefix_len 単位）で同意が有効な期間
+  terms_version: "" # 規約の版。半角英数字と . _ - で32文字以内。変更すると再同意が必要
+  difficulty: 18 # ブラウザーで計算する SHA-256 の先頭のゼロビット数（0～24）
+  state_file: consents.json # 同意の保存先。空文字なら再起動時にリセット
+  exempt_cidrs: [] # 同意を免除する範囲。autoban.exempt_cidrs も免除
+
 log:
   dir: logs # アクセスログと管理操作監査ログの保存先
   retention_days: 180 # アクセスログの自動削除日数。0 は自動削除なし

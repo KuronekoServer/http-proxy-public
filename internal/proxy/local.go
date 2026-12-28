@@ -39,9 +39,13 @@ func (x *session) tunnelTarget(kind guard.Kind) (net.Conn, error) {
 			return nil, &DialError{Reason: guard.SelfDenied}
 		}
 		kind = guard.KindLocal
+	} else if !x.consented(host, port) {
+		return nil, &DialError{Reason: guard.ConsentDenied}
 	}
-	if r := s.guard.CheckTarget(x.ci.client.Addr(), host, port, kind, ""); r != guard.OK {
-		return nil, &DialError{Reason: r}
+	if kind != guard.KindLocal || !s.cfg.Consent.Enabled {
+		if r := s.guard.CheckTarget(x.ci.client.Addr(), host, port, kind, ""); r != guard.OK {
+			return nil, &DialError{Reason: r}
+		}
 	}
 	if kind != guard.KindLocal {
 		dst, err := s.dialer.Dial(x.ctx, host, port)
@@ -114,7 +118,17 @@ func (s *Server) servePage(c net.Conn, ci *connection, secure bool, refusal guar
 			s.proxyStatus(w, "http_request_denied", refusal)
 			x.render(w, r, http.StatusForbidden, refusal, pageText{})
 		} else {
+			if secure {
+				state := c.(*tls.Conn).ConnectionState()
+				r.TLS = &state
+			}
+			if r.Method == http.MethodPost && s.cfg.Consent.Enabled {
+				input.N = maxConsentBody + 1
+			}
 			x.localInfo(w, r)
+			if r.Method == http.MethodPost && s.cfg.Consent.Enabled {
+				c.SetWriteDeadline(time.Now().Add(lim.HeaderTimeout.Duration))
+			}
 		}
 		res := http.Response{StatusCode: w.status, ProtoMajor: 1, ProtoMinor: 1, Header: w.header,
 			Close: r.Close || w.status != http.StatusOK, Request: r, Body: io.NopCloser(w), ContentLength: int64(w.Len())}
@@ -136,8 +150,20 @@ func (x *session) localInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, port, err := splitTarget(r.Host, 80)
-	if err != nil || !s.self(x.ci, host, port) || !strings.HasPrefix(r.RequestURI, "/") ||
-		(r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 || r.Header.Get("Upgrade") != "" {
+	if err != nil || !s.self(x.ci, host, port) || !strings.HasPrefix(r.RequestURI, "/") || r.Header.Get("Upgrade") != "" {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	if s.cfg.Consent.Enabled && r.Method == http.MethodPost && r.URL.Path == "/consent" {
+		x.record = x.ci.record(r.Proto, r.Method, "")
+		x.consent(w, r)
+		if x.record.Result == string(guard.ConsentAccepted) {
+			x.record.EndTime = time.Now()
+			s.logRecord(x.ci.client.Addr(), x.record)
+		}
+		return
+	}
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) || r.ContentLength != 0 {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}

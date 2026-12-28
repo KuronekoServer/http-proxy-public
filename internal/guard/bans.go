@@ -61,14 +61,15 @@ func (h *autoHeap) Pop() any {
 }
 
 type banList struct {
-	mu      sync.RWMutex
-	m       map[netip.Prefix]*banEntry
-	lengths map[int]int
-	auto    autoHeap
-	history time.Duration
-	dirty   bool
-	saveMu  sync.Mutex
-	path    string
+	mu       sync.RWMutex
+	m        map[netip.Prefix]*banEntry
+	lengths  map[int]int
+	auto     autoHeap
+	history  time.Duration
+	dirty    bool
+	saveMu   sync.Mutex
+	path     string
+	consents *consentStore // protected by mu, so bans and grants are atomic
 }
 
 func loadBans(path string) (*banList, error) {
@@ -116,10 +117,12 @@ func (b *banList) matches(a netip.Addr, exempt bool) bool {
 // Admission stops at the first match. Only the block page needs to know
 // which of several overlapping bans keeps the client blocked longest.
 func (b *banList) lookup(a netip.Addr, exempt bool, ban *Ban) bool {
-	a = a.Unmap()
-	now := time.Now()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	return b.lookupLocked(a.Unmap(), exempt, ban, time.Now())
+}
+
+func (b *banList) lookupLocked(a netip.Addr, exempt bool, ban *Ban, now time.Time) bool {
 	found := false
 	for bits := range b.lengths {
 		p, err := a.Prefix(bits)
@@ -227,6 +230,9 @@ func (b *banList) addLocked(p netip.Prefix, d time.Duration, reason, source stri
 		x.Expires = now.Add(d)
 	}
 	b.insert(x, true)
+	if b.consents != nil {
+		b.consents.revoke(p)
+	}
 	return b.m[p].Ban
 }
 
@@ -246,6 +252,9 @@ func (b *banList) remove(p netip.Prefix) bool {
 func (b *banList) expire(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.consents != nil {
+		b.consents.expire(now)
+	}
 	for _, x := range b.m {
 		if !b.keep(x.Ban, now) {
 			b.drop(x)
@@ -274,9 +283,11 @@ func (b *banList) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			b.flush()
+			b.flushConsents()
 			return
 		case <-t.C:
 			b.flush()
+			b.flushConsents()
 		}
 	}
 }
@@ -300,7 +311,7 @@ func (b *banList) flush() error {
 	b.dirty = false
 	b.mu.Unlock()
 
-	err := b.writeSnapshot(list)
+	err := writeSnapshot(b.path, list)
 	if err != nil {
 		b.mu.Lock()
 		b.dirty = true
@@ -310,14 +321,18 @@ func (b *banList) flush() error {
 	return err
 }
 
-func (b *banList) writeSnapshot(list []Ban) error {
-	if err := os.MkdirAll(filepath.Dir(b.path), 0o750); err != nil {
+func writeSnapshot(path string, list any) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	tmp := b.path + ".tmp"
+	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
+	}
+	// OpenFile's mode only applies when creating a new file.
+	if err := f.Chmod(0o600); err != nil {
+		return errors.Join(err, f.Close())
 	}
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
@@ -327,5 +342,5 @@ func (b *banList) writeSnapshot(list []Ban) error {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(tmp, b.path)
+	return os.Rename(tmp, path)
 }

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -87,6 +88,7 @@ type Config struct {
 	Limits    Limits    `yaml:"limits"`
 	ACL       ACL       `yaml:"acl"`
 	AutoBan   AutoBan   `yaml:"autoban"`
+	Consent   Consent   `yaml:"consent"`
 	SOCKS5    SOCKS5    `yaml:"socks5"`
 	Log       Log       `yaml:"log"`
 }
@@ -188,6 +190,15 @@ type AutoBan struct {
 	ExemptCIDRs    []string `yaml:"exempt_cidrs"`
 }
 
+type Consent struct {
+	Enabled      bool     `yaml:"enabled"`
+	Duration     Duration `yaml:"duration"`
+	TermsVersion string   `yaml:"terms_version"`
+	Difficulty   int      `yaml:"difficulty"`
+	StateFile    string   `yaml:"state_file"`
+	ExemptCIDRs  []string `yaml:"exempt_cidrs"`
+}
+
 type SOCKS5 struct {
 	AllowedPorts []int `yaml:"allowed_ports"`
 }
@@ -258,7 +269,8 @@ func Default() *Config {
 			BanDuration: Duration{time.Hour},
 			StateFile:   "bans.json",
 		},
-		SOCKS5: SOCKS5{AllowedPorts: []int{80, 443}},
+		Consent: Consent{Duration: Duration{24 * time.Hour}, Difficulty: 18, StateFile: "consents.json"},
+		SOCKS5:  SOCKS5{AllowedPorts: []int{80, 443}},
 		Log: Log{
 			Dir:           "logs",
 			RetentionDays: 180,
@@ -352,6 +364,25 @@ func (c *Config) Validate() error {
 	if needTLS && (c.TLS.CertFile == "" || c.TLS.KeyFile == "") {
 		add("tls.cert_file and tls.key_file are required for TLS listeners")
 	}
+	co := c.Consent
+	if co.Duration.Duration <= 0 {
+		add("consent.duration: must be positive")
+	}
+	if !regexp.MustCompile(`^[A-Za-z0-9._-]{0,32}$`).MatchString(co.TermsVersion) {
+		add("consent.terms_version: expected up to 32 letters (ASCII), digits, dots, underscores or hyphens")
+	}
+	if co.Difficulty < 0 || co.Difficulty > 24 {
+		add("consent.difficulty: must be between 0 and 24")
+	}
+	if co.Enabled && len(c.Listen.HTTP) == 0 && (c.TLS.CertFile == "" || c.TLS.KeyFile == "") {
+		add("consent.enabled: the consent page requires listen.http or both tls.cert_file and tls.key_file")
+	}
+	if co.Enabled && co.StateFile != "" && c.AutoBan.StateFile != "" {
+		a, b := filepath.Clean(co.StateFile), filepath.Clean(c.AutoBan.StateFile)
+		if a == b || a == b+".tmp" || b == a+".tmp" {
+			add("consent.state_file: must not overlap autoban.state_file or its temporary file")
+		}
+	}
 	if len(c.Listen.HTTP)+len(c.Listen.HTTPS)+len(c.Listen.HTTP3)+len(c.Listen.SOCKS5)+len(c.Listen.SOCKS5TLS) == 0 {
 		add("listen: no listener configured")
 	}
@@ -368,6 +399,7 @@ func (c *Config) Validate() error {
 		"acl.deny_client_cidrs":   c.ACL.DenyClientCIDRs,
 		"acl.deny_dest_cidrs":     c.ACL.DenyDestCIDRs,
 		"autoban.exempt_cidrs":    c.AutoBan.ExemptCIDRs,
+		"consent.exempt_cidrs":    co.ExemptCIDRs,
 		"dashboard.allowed_cidrs": c.Dashboard.AllowedCIDRs,
 	} {
 		for _, s := range list {

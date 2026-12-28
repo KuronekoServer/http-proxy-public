@@ -189,6 +189,14 @@ autoban:
   state_file: /var/lib/kproxy/bans.json
   exempt_cidrs: []
 
+consent:
+  enabled: false
+  duration: 24h
+  terms_version: ""
+  difficulty: 18
+  state_file: /var/lib/kproxy/consents.json
+  exempt_cidrs: []
+
 log:
   dir: /var/log/kproxy
   retention_days: 180
@@ -233,7 +241,21 @@ dashboard:
 
 証明書と秘密鍵を設定すると、プロキシを使ったまま `https://proxy.example.com/` を開けます。ホスト名は `server.visible_hostname` に置き換えてください。HTTP・HTTPS・HTTP/3 の CONNECT と SOCKS5 では、自身のホスト名または IP アドレスの 443 番と `listen.https` の待受ポートで、TLS 上の HTTP/1.1 に応答します。SOCKS5 では 80 番と `listen.http` の待受ポートでも平文の HTTP に応答します。
 
-これらの宛先は許可ポートに追加する必要はありません。プロセス内で案内ページ、`/robots.txt`、`/.well-known/security.txt` だけを返します。外部への転送や再度の CONNECT はできません。ほかのポートへの自己接続は引き続き `DENIED_LOOP` で拒否します。
+これらの宛先は許可ポートに追加する必要はありません。プロセス内で案内ページ、`/robots.txt`、`/.well-known/security.txt` を返し、同意を求める設定では `POST /consent` も受け付けます。外部への転送や再度の CONNECT はできません。ほかのポートへの自己接続は引き続き `DENIED_LOOP` で拒否します。
+
+### 利用前に規約への同意を求める
+
+`consent.enabled: true` にすると、公開プロキシを見つけてすぐに使い始めるプログラムからの通信を減らせます。既定では無効です。同意の操作や計算は、意図してプログラムを作れば自動化できます。本人確認には使えません。
+
+1. `server.terms_url` と `server.privacy_url` を設定します。この2つの URL のホストとそのサブドメインだけは、規約を読めるように、同意前でもプロキシ経由で開けます（80番と443番）。
+2. 証明書と秘密鍵を設定し、プロキシを設定済みのブラウザーで `https://proxy.example.com/` を開きます。証明書を使わない場合は `listen.http` が必要です。その場合は `http://proxy.example.com/` を開きます。
+3. 表示された接続元 IP と、利用規約・プライバシーポリシーを確認し、同意のチェックを入れて「同意して利用を開始」を押します。チェックのない送信は受け付けません。ブラウザーの JavaScript が計算を終えると、案内ページに同意の有効期限が表示されます。計算に使うデータは発行から10分間有効です。`difficulty` は SHA-256 の先頭に必要なゼロビット数で、0～24 の範囲で指定します。既定は18です。
+
+同意は IPv4 では IP アドレス、IPv6 では `limits.ipv6_prefix_len`（既定 /64）単位です。同じ接続元を使う全員に適用されます。IPv4 と IPv6 は別々に登録します。`duration`（既定24時間）が過ぎると次の要求から再同意が必要です。接続中のトンネルはそのまま使えます。手動・自動のどちらの BAN でも対象の同意を取り消します。`consent.exempt_cidrs` は同意だけを免除します。`autoban.exempt_cidrs` の接続元も同意は不要です。
+
+`terms_version` には半角英数字と `.`、`_`、`-` を使って32文字以内で規約の版を指定します。空文字も使えます。規約を改定したら版を変更して再起動すると、以前の同意は無効になります。`state_file`（既定 `consents.json`）は BAN とは別のファイルにし、接続元 IP を含むため読み取りを制限します。空文字ならメモリーだけに保持します。上限は10万件で、期限の早いものから入れ替えます。
+
+同意前にブラウザーで `http://` のサイトを開くと、案内ページへ移動します（302）。Chrome では、その前に「安全な接続をサポートしていません」という警告が出ることがあります。それ以外の HTTP 転送と CONNECT には 403、SOCKS5 には応答番号 2 を返します。`https://` のサイトと SOCKS5 では、プロキシから画面を表示できず、ブラウザーの接続エラーになります。利用者には、先に案内ページを開くよう案内してください。宛先の名前解決や接続は行いません。接続数や要求数などの上限は適用しますが、同意前の再試行を自動 BAN の違反回数に含めません。
 
 ### 利用を制限した接続元への案内
 

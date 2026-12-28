@@ -32,6 +32,8 @@ const (
 	OK              Reason = ""
 	Banned          Reason = "DENIED_BANNED"
 	ClientDenied    Reason = "DENIED_CLIENT_ACL"
+	ConsentDenied   Reason = "DENIED_CONSENT"
+	ConsentAccepted Reason = "CONSENT_ACCEPTED"
 	ServerFull      Reason = "DENIED_SERVER_FULL"
 	TooManyConns    Reason = "DENIED_CLIENT_CONN_LIMIT"
 	ConnRateLimited Reason = "DENIED_CLIENT_CONN_RATE"
@@ -187,6 +189,11 @@ func New(cfg *config.Config, selfAddrs []netip.Addr) (*Guard, error) {
 	g.bans, err = loadBanHistory(ab.StateFile, history)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Consent.Enabled {
+		if err := g.loadConsents(); err != nil {
+			return nil, err
+		}
 	}
 	return g, nil
 }
@@ -549,6 +556,9 @@ func (g *Guard) Violation(a netip.Addr, r Reason) {
 	if !ab.Enabled || ab.Violations <= 0 || g.isExempt(a) {
 		return
 	}
+	if _, ok := g.Consent(a); !ok {
+		return
+	}
 	g.observe(a, func(st *clientState, now time.Time) string {
 		if now.Sub(st.vStart) > ab.Window.Duration {
 			st.vStart = now
@@ -631,7 +641,7 @@ func itoa(i int) string {
 
 // Run removes idle state and expired bans until ctx is done.
 func (g *Guard) Run(ctx context.Context) {
-	if g.bans.path != "" {
+	if g.bans.path != "" || g.bans.consents != nil && g.cfg.Consent.StateFile != "" {
 		var saves sync.WaitGroup
 		saves.Go(func() { g.bans.run(ctx) })
 		defer saves.Wait()

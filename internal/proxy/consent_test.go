@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KuronekoServer
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
+	"github.com/KuronekoServer/http-proxy-public/internal/config"
+	"github.com/KuronekoServer/http-proxy-public/internal/guard"
+	"github.com/quic-go/quic-go/http3"
+)
+
+func consentConfig(t *testing.T, ports ...int) *config.Config {
+	c := testConfig(t, ports...)
+	c.Consent.Enabled = true
+	c.Consent.StateFile = ""
+	c.Consent.TermsVersion = "v1.2_A-b"
+	c.Consent.Difficulty = 0
+	c.AutoBan.Violations = 1
+	return c
+}
+
+func pageChallenge(t *testing.T, html string) string {
+	t.Helper()
+	_, tail, ok := strings.Cut(html, `name="challenge" value="`)
+	challenge, _, end := strings.Cut(tail, `"`)
+	if !ok || !end || challenge == "" {
+		t.Fatal("missing challenge")
+	}
+	return challenge
+}
+
+func TestConsentChallenge(t *testing.T) {
+	cfg := consentConfig(t)
+	s, err := newServer(cfg, nil)
+	check(t, err)
+	a, b, foreign := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("2001:db8:1::1")
+	now := time.Unix(100, 0)
+	token := s.challenge(a, now)
+	if token == s.challenge(a, now) || !s.validProof(b, token, "0", now) || !s.validProof(a, token, "0", now.Add(599*time.Second)) ||
+		s.validProof(a, token, "0", now.Add(10*time.Minute)) || s.validProof(foreign, token, "0", now) {
+		t.Fatal("binding or expiry")
+	}
+	for _, bad := range []string{"", "-1", "abc", "1.0", "0\n"} {
+		if s.validProof(a, token, bad, now) {
+			t.Fatal(bad)
+		}
+	}
+	for _, bad := range []string{token[1:], "!", token + "\n", token[:40] + "AA" + token[42:]} {
+		if bad != token && s.validProof(a, bad, "0", now) {
+			t.Fatal("accepted tampering")
+		}
+	}
+	other, err := newServer(cfg, nil)
+	check(t, err)
+	if other.validProof(a, token, "0", now) {
+		t.Fatal("key reused")
+	}
+	cfg.Consent.Difficulty = 1
+	if s.validProof(a, token, "0", now) {
+		t.Fatal("changed difficulty")
+	}
+	cfg.Consent.Difficulty = 0
+	cfg.Consent.TermsVersion = "v2"
+	if s.validProof(a, token, "0", now) {
+		t.Fatal("changed version")
+	}
+}
+
+func TestConsentScript(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable: cannot execute the shipped consent script")
+	}
+	cfg := consentConfig(t)
+	cfg.Server.ServiceName = `<script>"evil"</script>`
+	cfg.Server.TermsURL = "https://example.org/terms?x=1&y=2"
+	cfg.Server.PrivacyURL = "https://example.org/privacy"
+	cfg.Consent.Difficulty = 18
+	s, _ := start(t, cfg)
+	h, html := requestPage(t, s, "/", "en", 200)
+	assertPageText(t, html, []string{"&lt;script&gt;", "Agree and start", "I have read and agree to the Terms of Service and the Privacy Policy.", `name="agree" value="yes" required`, "IPv4", "IPv6", "180 days", "127.0.0.1", "24 hours", "terms?x=1&amp;y=2", "https://example.org/privacy", `aria-live="polite"`, "<noscript>", `data-difficulty="18"`}, []string{"onclick=", "<script>\"evil", "crypto.subtle"})
+	token := pageChallenge(t, html)
+	_, tail, _ := strings.Cut(html, "<script>")
+	script, _, _ := strings.Cut(tail, "</script>")
+	hash := sha256.Sum256([]byte(script))
+	csp := h.Get("Content-Security-Policy")
+	if script == "" || !strings.Contains(csp, "script-src 'sha256-"+base64.StdEncoding.EncodeToString(hash[:])+"'") || !strings.Contains(csp, "form-action 'self'") || strings.Contains(csp, "unsafe-inline") {
+		t.Fatal(csp)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	js := `const button={},statusNode={};
+const form={dataset:{difficulty:"18"},elements:{challenge:{value:process.argv[1]},counter:{}},
+querySelector:s=>s==="button"?button:statusNode,
+addEventListener:(type,fn)=>{if(type==="submit")form.run=fn},
+submit:()=>{if(button.disabled && statusNode.textContent)process.stdout.write(form.elements.counter.value)}};
+const document={querySelector:()=>form,documentElement:{lang:"en"}};
+` + script + "\nform.run({preventDefault(){}});"
+	out, err := exec.CommandContext(ctx, node, "-e", js, token).CombinedOutput()
+	client := netip.MustParseAddr("127.0.0.1")
+	if err != nil || !s.validProof(client, token, string(out), time.Now()) {
+		t.Fatalf("JS proof %q: %v", out, err)
+	}
+	if string(out) != "0" && s.validProof(client, token, "0", time.Now()) {
+		t.Fatal("invalid counter accepted")
+	}
+}
+
+func consentTransport(t *testing.T, major int) http.RoundTripper {
+	tc := &tls.Config{InsecureSkipVerify: true}
+	if major == 3 {
+		h := &http3.Transport{TLSClientConfig: tc}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	h := &http.Transport{TLSClientConfig: tc, ForceAttemptHTTP2: major == 2}
+	t.Cleanup(h.CloseIdleConnections)
+	return h
+}
+
+func TestConsentFlow(t *testing.T) {
+	for _, path := range []string{"http", "absolute", "self", "https", "h2", "h3", "connect", "connectTLS", "connectH2", "connectH3", "socks80", "socks443", "socksTLS"} {
+		t.Run(path, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "forwarded") }))
+			defer up.Close()
+			cfg := consentConfig(t, int(addr(up.Listener.Addr()).Port()))
+			cfg.Server.SelfAddresses = []string{"192.0.2.1"}
+			cfg.AutoBan.DestAttempts = 2
+			cfg.AutoBan.TrapDomains = []string{cfg.Server.VisibleHostname}
+			setCert(t, cfg)
+			cfg.Listen.HTTPS, cfg.Listen.HTTP3, cfg.Listen.SOCKS5 = cfg.Listen.HTTP, cfg.Listen.HTTP, cfg.Listen.HTTP
+			cfg.Listen.SOCKS5TLS = cfg.Listen.HTTP
+			s, stop := start(t, cfg)
+			host := cfg.Server.VisibleHostname
+			scheme, listener, major := "https", "http", 1
+			var tunnel net.Conn
+			switch path {
+			case "http", "absolute", "self":
+				scheme = "http"
+				if path == "self" {
+					host = cfg.Server.SelfAddresses[0]
+				}
+			case "https":
+				listener = "https"
+			case "h2":
+				listener, major = "https", 2
+			case "h3":
+				listener, major = "http3", 3
+			case "connect", "connectTLS":
+				if path == "connectTLS" {
+					listener = "https"
+				}
+				tunnel = localConnect(t, s, listener, host+":443")
+			case "connectH2", "connectH3":
+				proto := "HTTP/2.0"
+				listener = "https"
+				if path == "connectH3" {
+					proto, listener = "HTTP/3.0", "http3"
+				}
+				in, out, _ := openStream(t, s, proto, host+":443")
+				tunnel = streamClient{in: in, out: out}
+			case "socks80", "socks443":
+				listener = "socks5"
+				if path == "socks80" {
+					scheme = "http"
+				}
+				tunnel = localSOCKS(t, s, host+":"+strings.TrimPrefix(path, "socks"))
+			case "socksTLS":
+				listener = "socks5_tls"
+				tunnel = tls.Client(dial(t, s, listener), &tls.Config{InsecureSkipVerify: true})
+				req := append([]byte{5, 1, 0, 5, 1, 0, 3, byte(len(host))}, host...)
+				_, err := tunnel.Write(append(req, 1, 187)) // port 443
+				check(t, err)
+				expect(t, tunnel, "\x05\x00\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+			}
+			if tunnel != nil && scheme == "https" {
+				tunnel = clientTLS(t, tunnel)
+			}
+			var br *bufio.Reader
+			if tunnel != nil {
+				br = bufio.NewReader(tunnel)
+			}
+			tr := consentTransport(t, major)
+			origin := scheme + "://" + host
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			do := func(method, target, data string, code int) *http.Response {
+				t.Helper()
+				base := scheme + "://" + s.endpoints[listener][0]
+				if path == "absolute" || path == "self" {
+					base = origin
+				}
+				req, err := http.NewRequestWithContext(ctx, method, base+target, strings.NewReader(data))
+				check(t, err)
+				req.Host = host
+				req.Header.Set("Accept-Language", "en")
+				if method == "POST" {
+					req.Header.Set("Origin", origin)
+					req.Header.Set("Sec-Fetch-Site", "same-origin")
+					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				}
+				if tunnel != nil {
+					check(t, req.Write(tunnel))
+					return readResponse(t, br, code)
+				}
+				if path == "absolute" || path == "self" {
+					c := dial(t, s, "http")
+					req.Close = true
+					check(t, req.WriteProxy(c))
+					return readResponse(t, bufio.NewReader(c), code)
+				}
+				res, err := tr.RoundTrip(req)
+				check(t, err)
+				if res.ProtoMajor != major || res.StatusCode != code {
+					t.Fatal(res.Proto, res.Status, body(t, res))
+				}
+				return res
+			}
+			html := body(t, do("GET", "/", "", 200))
+			token := pageChallenge(t, html)
+			res := do("POST", "/consent", "challenge="+token+"&counter=0&agree=yes", 303)
+			body(t, res)
+			if res.Header.Get("Location") != "/" {
+				t.Fatal(res.Header)
+			}
+			_, html = requestPage(t, s, "/", "en", 200)
+			assertPageText(t, html, []string{"Consented until", "Report abuse"}, []string{"<form", "<script>"})
+			_, html = requestPage(t, s, up.URL+"/", "en", 200)
+			if html != "forwarded" {
+				t.Fatal(html)
+			}
+			stop()
+			if s.guard.GlobalConns() != 0 || len(s.stats.Sessions(0)) != 0 {
+				t.Fatal("slot leaked")
+			}
+			port := 80
+			if scheme == "https" {
+				port = 443
+			}
+			var accepted, outer string
+			count, posts := 0, 0
+			check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, _ []byte) bool {
+				if r.Method == "CONNECT" {
+					outer = r.ConnID
+				}
+				if r.Method == "POST" {
+					posts++
+				}
+				if r.Result == string(guard.ConsentAccepted) {
+					count++
+					accepted = r.ConnID
+					start, err := r.ParsedStart()
+					end, e := r.ParsedTime()
+					if err != nil || e != nil || end.Before(start) || r.ConnID == "" || r.Listener != listener || r.ClientIP != "127.0.0.1" || r.ClientPort <= 0 || r.LocalPort <= 0 ||
+						r.Method != "POST" || r.Status != 303 || r.DestHost != cfg.Server.VisibleHostname || r.DestPort != port || r.OutIP != "" ||
+						r.URL != scheme+"://"+cfg.Server.VisibleHostname+"/consent/"+cfg.Consent.TermsVersion {
+						t.Errorf("evidence: %+v", r)
+					}
+				}
+				return true
+			}))
+			if count != 1 || posts != 1 || tunnel != nil && accepted != outer {
+				t.Fatal(count, posts, accepted, outer)
+			}
+		})
+	}
+}
+
+func TestConsentDenials(t *testing.T) {
+	cfg := consentConfig(t, 80, 443)
+	setCert(t, cfg)
+	cfg.Listen.HTTPS, cfg.Listen.HTTP3, cfg.Listen.SOCKS5, cfg.Listen.SOCKS5TLS = cfg.Listen.HTTP, cfg.Listen.HTTP, cfg.Listen.HTTP, cfg.Listen.HTTP
+	cfg.AutoBan.LoginPaths = []string{"login"}
+	cfg.AutoBan.LoginAttempts, cfg.AutoBan.ScanFailures, cfg.AutoBan.DestAttempts = 1, 1, 1
+	cfg.AutoBan.TrapDomains = []string{"trap.example"}
+	s, err := newServer(cfg, nil)
+	check(t, err)
+	var attempts atomic.Int32
+	s.dialer.nd.Control = func(string, string, syscall.RawConn) error { attempts.Add(1); return syscall.ECONNREFUSED }
+	for _, cache := range s.dialer.dns {
+		cache.r = &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+			attempts.Add(1)
+			return nil, syscall.ECONNREFUSED
+		}}
+	}
+	startServer(t, s)
+	denied := func(r *http.Response, major int) {
+		t.Helper()
+		if r.StatusCode != 403 || r.ProtoMajor != major || major == 1 && !r.Close || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_CONSENT") {
+			t.Fatal(r.Status, r.Proto, r.Header)
+		}
+		html := body(t, r)
+		assertPageText(t, html, []string{"DENIED_CONSENT", `href="https://proxy.example.com/"`}, []string{"<form", "<script"})
+		assertPageCSP(t, r.Header, html)
+	}
+	for _, listener := range []string{"http", "https"} {
+		for _, target := range []string{"http://trap.example:25/login", "https://example.org/login", "http://192.0.2.2/", "other.example:443"} {
+			c := dial(t, s, listener)
+			if listener == "https" {
+				c = tls.Client(c, &tls.Config{InsecureSkipVerify: true})
+			}
+			method := "GET"
+			if !strings.Contains(target, "//") {
+				method = "CONNECT"
+			}
+			_, err := fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: other.example:443\r\n\r\n", method, target)
+			check(t, err)
+			br := bufio.NewReader(c)
+			denied(readResponse(t, br, 403), 1)
+			if _, err := br.ReadByte(); err != io.EOF {
+				t.Fatal("still open", err)
+			}
+			c.Close()
+		}
+	}
+	for major, listener := range map[int]string{2: "https", 3: "http3"} {
+		tr := consentTransport(t, major)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for _, method := range []string{"GET", "CONNECT"} {
+			req, err := http.NewRequestWithContext(ctx, method, "https://"+s.endpoints[listener][0], nil)
+			check(t, err)
+			req.Host = "example.org:443"
+			r, err := tr.RoundTrip(req)
+			check(t, err)
+			denied(r, major)
+		}
+	}
+	for _, name := range []string{"socks5", "socks5_tls"} {
+		c := dial(t, s, name)
+		if name == "socks5_tls" {
+			c = tls.Client(c, &tls.Config{InsecureSkipVerify: true})
+		}
+		_, err := c.Write([]byte{5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 2, 0, 80})
+		check(t, err)
+		expect(t, c, "\x05\x00\x05\x02")
+		c.Close()
+	}
+	if len(s.guard.Bans()) != 0 || attempts.Load() != 0 || s.stats.Snapshot().Denied["DENIED_CONSENT"] != 14 {
+		t.Fatal(s.guard.Bans(), attempts.Load(), s.stats.Snapshot())
+	}
+}
+
+func TestConsentTunnelExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := consentConfig(t)
+		cfg.Limits.PerIPBandwidth = 0
+		s, err := newServer(cfg, nil)
+		check(t, err)
+		ci := &connection{client: netip.MustParseAddrPort("192.0.2.1:1234")}
+		if !s.guard.AcceptConsent(ci.client.Addr()) {
+			t.Fatal("grant")
+		}
+		x := s.begin(t.Context(), ci, "HTTP/1.1", "CONNECT", "example.org:443", true)
+		defer s.stats.Unregister(x.active)
+		defer x.cancel()
+		x.target("example.org", 443)
+		client, in := net.Pipe()
+		defer client.Close()
+		up, out := net.Pipe()
+		defer up.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			x.relay(in, in, func() { in.Close() }, out)
+		}()
+		synctest.Wait()
+		time.Sleep(cfg.Consent.Duration.Duration)
+		if _, err := x.tunnelTarget(guard.KindConnect); reasonOf(err, guard.OK) != guard.ConsentDenied {
+			t.Fatal("new tunnel allowed", err)
+		}
+		_, err = io.WriteString(client, "ping")
+		check(t, err)
+		expect(t, up, "ping")
+		_, err = io.WriteString(up, "pong")
+		check(t, err)
+		expect(t, client, "pong")
+		check(t, up.Close())
+		<-done
+		checkRelay(t, x, "OK", 4, 4)
+	})
+}
+
+func TestConsentIncompleteUpload(t *testing.T) {
+	cfg := consentConfig(t)
+	cfg.Limits.PerIPMaxConnections = 1
+	cfg.Limits.PerIPRequestRate, cfg.Limits.PerIPRequestBurst = .001, 1
+	s, stop := start(t, cfg)
+	c := dial(t, s, "http")
+	check(t, c.SetDeadline(time.Now().Add(2*time.Second)))
+	_, err := fmt.Fprint(c, "POST http://other.example/ HTTP/1.1\r\nHost: other.example\r\nContent-Length: 100\r\n\r\n")
+	check(t, err)
+	br := bufio.NewReader(c)
+	body(t, readResponse(t, br, 403))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatal("upload held slot", err)
+	}
+	h, _ := requestPage(t, s, "http://other.example/", "en", 429)
+	if !strings.Contains(h.Get("Proxy-Status"), string(guard.ReqRateLimited)) || len(s.guard.Bans()) != 0 {
+		t.Fatal(h, s.guard.Bans())
+	}
+	stop()
+	if s.guard.GlobalConns() != 0 {
+		t.Fatal("leaked connection")
+	}
+}
+
+func TestConsentRefusals(t *testing.T) {
+	cfg := consentConfig(t)
+	s, stop := start(t, cfg)
+	for range 10 {
+		_, html := requestPage(t, s, "http://other.example/", "en", 403)
+		assertPageText(t, html, []string{"http://proxy.example.com/", "agree"}, []string{"<form", "<script"})
+	}
+	stop()
+	var repeats []int
+	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, _ []byte) bool {
+		if r.Result != "DENIED_CONSENT" {
+			t.Error(r)
+		}
+		repeats = append(repeats, r.Repeat)
+		return true
+	}))
+	if len(repeats) != 2 || repeats[0] != 0 || repeats[1] != 9 || s.stats.Snapshot().Denied["DENIED_CONSENT"] != 10 {
+		t.Fatal(repeats)
+	}
+}
+
+func TestConsentRedirect(t *testing.T) {
+	s, _ := start(t, consentConfig(t, 80))
+	const html = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n"
+	for _, tc := range []struct {
+		name, method, target, headers string
+		want                          int
+	}{
+		{"browser", "GET", "http://other.example/a?b=c", html, 302},
+		{"program", "GET", "http://other.example/", "Accept: */*\r\n", 403},
+		{"no accept", "GET", "http://other.example/", "", 403},
+		{"form", "POST", "http://other.example/", html + "Content-Length: 0\r\n", 403},
+		{"tunnel", "CONNECT", "other.example:443", html, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := dial(t, s, "http")
+			defer c.Close()
+			_, err := fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: other.example\r\n%s\r\n", tc.method, tc.target, tc.headers)
+			check(t, err)
+			r := readResponse(t, bufio.NewReader(c), tc.want)
+			location := ""
+			if tc.want == 302 {
+				location = "http://proxy.example.com/"
+			}
+			if r.Header.Get("Location") != location || r.Header.Get("Cache-Control") != "no-store" || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_CONSENT") {
+				t.Fatal(r.Header)
+			}
+		})
+	}
+	if s.stats.Snapshot().Denied["DENIED_CONSENT"] != 5 {
+		t.Fatal(s.stats.Snapshot())
+	}
+}
+
+func TestConsentLoggedItems(t *testing.T) {
+	for _, agent := range []bool{false, true} {
+		cfg := consentConfig(t)
+		cfg.Log.LogUserAgent = agent
+		s, _ := start(t, cfg)
+		for lang, want := range map[string]string{"ja": "接続先など。", "en": "your IP address and the destination."} {
+			_, html := requestPage(t, s, "/", lang, 200)
+			if strings.Contains(html, want) == agent || strings.Contains(html, "User-Agent") != agent {
+				t.Error(lang, agent)
+			}
+		}
+	}
+}
+
+func TestConsentPost(t *testing.T) {
+	cfg := consentConfig(t)
+	cfg.Limits.HeaderTimeout.Duration = 200 * time.Millisecond
+	cfg.Listen.SOCKS5 = cfg.Listen.HTTP
+	s, _ := start(t, cfg)
+	for path, want := range map[string]string{"/robots.txt": "Disallow: /", "/.well-known/security.txt": "Contact:", "/": "同意して利用を開始"} {
+		_, html := requestPage(t, s, path, "ja", 200)
+		assertPageText(t, html, []string{want}, nil)
+	}
+	_, html := requestPage(t, s, "/", "en", 200)
+	token := pageChallenge(t, html)
+	data := url.Values{"challenge": {token}, "counter": {"0"}, "agree": {"yes"}}.Encode()
+	for _, tunnel := range []bool{false, true} {
+		for _, bad := range []string{"host", "origin", "scheme", "port", "fetch", "duplicate", "type", "oversize", "slow", "bad token", "no agreement"} {
+			t.Run(strconv.FormatBool(tunnel)+"/"+bad, func(t *testing.T) {
+				host, typ, headers, payload := cfg.Server.VisibleHostname, "application/x-www-form-urlencoded", "", data
+				want := 400
+				switch bad {
+				case "host":
+					host = "other.example"
+					if tunnel {
+						want = 403
+					}
+				case "origin":
+					headers = "Origin: http://other.example\r\n"
+				case "scheme":
+					headers = "Origin: https://proxy.example.com\r\n"
+				case "port":
+					headers = "Origin: http://proxy.example.com:81\r\n"
+				case "fetch":
+					headers = "Sec-Fetch-Site: same-site\r\n"
+				case "duplicate":
+					payload += "&counter=0"
+				case "type":
+					typ = "text/plain"
+				case "oversize":
+					payload += "&extra=" + strings.Repeat("a", maxConsentBody)
+				case "bad token":
+					payload = "challenge=invalid&counter=0&agree=yes"
+				case "no agreement":
+					payload = strings.Replace(data, "agree=yes", "agree=no", 1)
+				}
+				size := len(payload)
+				if bad == "slow" {
+					payload = ""
+				}
+				var c net.Conn
+				if tunnel {
+					c = localSOCKS(t, s, "proxy.example.com:80")
+				} else {
+					c = dial(t, s, "http")
+				}
+				defer c.Close()
+				_, err := fmt.Fprintf(c, "POST /consent HTTP/1.1\r\nHost: %s\r\nContent-Type: %s\r\n%sContent-Length: %d\r\nAccept-Language: en\r\n\r\n%s", host, typ, headers, size, payload)
+				check(t, err)
+				page := body(t, readResponse(t, bufio.NewReader(c), want))
+				if bad == "host" {
+					assertPageText(t, page, nil, []string{"<script", "<form"})
+				} else {
+					if pageChallenge(t, page) == token || !strings.Contains(page, "could not verify") {
+						t.Fatal("missing error or reused challenge")
+					}
+				}
+				if _, ok := s.guard.Consent(netip.MustParseAddr("127.0.0.1")); ok || len(s.guard.Bans()) > 0 {
+					t.Fatal("invalid POST granted or banned")
+				}
+			})
+		}
+	}
+}
+
+func TestConsentTermsReadable(t *testing.T) {
+	cfg := testConfig(t, 80, 443)
+	cfg.Consent.Enabled = true
+	cfg.Consent.StateFile = ""
+	cfg.Server.TermsURL = "https://Terms.example/proxy"
+	cfg.Server.PrivacyURL = "https://privacy.example:8443/"
+	s, err := newServer(cfg, nil)
+	check(t, err)
+	x := &session{server: s, ci: &connection{client: netip.MustParseAddrPort("192.0.2.1:1234")}}
+	for _, tc := range []struct {
+		host string
+		port int
+		want bool
+	}{
+		{"terms.example", 443, true},
+		{"TERMS.example.", 80, true},
+		{"privacy.example", 443, true},
+		{"terms.example", 22, false},
+		{"cdn.Terms.example", 443, true},
+		{"cdn.terms.example", 22, false},
+		{"example", 443, false},
+		{"evilterms.example", 443, false},
+		{"other.example", 443, false},
+		{"", 443, false},
+	} {
+		if got := x.consented(tc.host, tc.port); got != tc.want {
+			t.Error(tc.host, tc.port, got)
+		}
+	}
+}
