@@ -9,8 +9,10 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -445,6 +447,36 @@ func TestConsentRefusals(t *testing.T) {
 	}))
 	if len(repeats) != 2 || repeats[0] != 0 || repeats[1] != 9 || s.stats.Snapshot().Denied["DENIED_CONSENT"] != 10 {
 		t.Fatal(repeats)
+	}
+}
+
+func TestMissingCertificate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*config.Config)
+		ok     bool
+	}{
+		"packaged config":   {func(*config.Config) {}, true},
+		"consent over HTTP": {func(c *config.Config) { c.Consent.Enabled = true }, true},
+		"https":             {func(c *config.Config) { c.Listen.HTTPS = c.Listen.HTTP }, false},
+		"http3":             {func(c *config.Config) { c.Listen.HTTP3 = c.Listen.HTTP }, false},
+		"socks5_tls":        {func(c *config.Config) { c.Listen.SOCKS5TLS = c.Listen.HTTP }, false},
+		"dashboard":         {func(c *config.Config) { c.Dashboard.Enabled, c.Dashboard.TLS = true, true }, false},
+		"consent page": {func(c *config.Config) {
+			c.Consent.Enabled = true
+			c.Listen.SOCKS5, c.Listen.HTTP = c.Listen.HTTP, nil
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.Consent.StateFile = ""
+			cfg.TLS.CertFile, cfg.TLS.KeyFile = t.TempDir()+"/cert.pem", t.TempDir()+"/key.pem"
+			cfg.Dashboard.PasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+			tc.change(cfg)
+			s, err := newServer(cfg, nil)
+			if tc.ok && (err != nil || s.cert != nil) || !tc.ok && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

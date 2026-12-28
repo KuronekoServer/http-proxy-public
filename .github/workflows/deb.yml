@@ -176,13 +176,21 @@ jobs:
       - name: Check stopped and running reinstalls, removal and purge
         working-directory: dist/ppa
         run: |
+          # is-active alone also passes just before a failing start exits.
+          answers() {
+            curl -q --noproxy '*' --fail --silent --show-error --output /dev/null --max-time 5 \
+              --retry 5 --retry-connrefused --retry-max-time 15 http://127.0.0.1:8080/robots.txt
+          }
           sudo dpkg -i ./kproxy_*_amd64.deb
           test "$(systemctl is-active kproxy.service)" = inactive
           sudo systemctl start kproxy.service
+          answers
           pid=$(systemctl show -p MainPID --value kproxy.service)
           test "$pid" -gt 0
           sudo dpkg -i ./kproxy_*_amd64.deb
+          answers
           systemctl is-active --quiet kproxy.service
+          test "$(systemctl show -p NRestarts --value kproxy.service)" = 0
           test "$(systemctl show -p MainPID --value kproxy.service)" != "$pid"
           test "$(systemctl is-enabled kproxy.service)" = disabled
           sudo -u kproxy touch /var/log/kproxy/keep /var/lib/kproxy/keep

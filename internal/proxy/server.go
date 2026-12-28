@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -103,8 +104,17 @@ func newServer(c *config.Config, self []netip.Addr) (*Server, error) {
 		rand.Read(s.consentKey[:])
 	}
 	if c.TLS.CertFile != "" && c.TLS.KeyFile != "" {
-		if s.cert, err = newCertReloader(c.TLS.CertFile, c.TLS.KeyFile); err != nil {
+		s.cert, err = newCertReloader(c.TLS.CertFile, c.TLS.KeyFile)
+		// Without a TLS listener the certificate only serves this proxy's own
+		// page through tunnels. The packaged config names files that may not
+		// exist yet, so start without them unless something depends on them.
+		li := c.Listen
+		needed := len(li.HTTPS)+len(li.HTTP3)+len(li.SOCKS5TLS) > 0 || (c.Dashboard.Enabled && c.Dashboard.TLS) || (c.Consent.Enabled && len(li.HTTP) == 0)
+		if err != nil && needed {
 			return nil, err
+		}
+		if err != nil {
+			slog.Warn("TLS certificate not loaded; no listener needs it", "error", err)
 		}
 	}
 	l := c.Limits
