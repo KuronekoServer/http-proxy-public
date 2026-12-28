@@ -135,14 +135,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			x.reject(w, r, guard.BadRequest, nil)
 			return
 		}
-		if s.self(ci, host, port) {
-			x.reject(w, r, guard.SelfDenied, nil)
-			return
-		}
-		if reason := s.guard.CheckPort(port, guard.KindConnect); reason != guard.OK {
-			x.reject(w, r, reason, nil)
-			return
-		}
 		x.connect(w, r)
 		return
 	}
@@ -154,7 +146,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		x.reject(w, r, guard.MethodDenied, nil)
 		return
 	}
-	if reason := s.guard.CheckPort(port, guard.KindHTTP); reason != guard.OK {
+	if reason := s.guard.CheckTarget(ci.client.Addr(), host, port, guard.KindHTTP, u.Path); reason != guard.OK {
 		x.reject(w, r, reason, nil)
 		return
 	}
@@ -185,7 +177,7 @@ func tunnelInput(buffered *bufio.Reader, socket io.Reader) io.Reader {
 }
 
 func (x *session) connect(w http.ResponseWriter, r *http.Request) {
-	dst, err := x.server.dialer.Dial(x.ctx, x.record.DestHost, x.record.DestPort)
+	dst, err := x.tunnelTarget(guard.KindConnect)
 	if err != nil {
 		if x.ctx.Err() != nil {
 			x.failure(guard.ClientClosed, x.ctx.Err())
@@ -195,7 +187,6 @@ func (x *session) connect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer dst.Close()
-	x.connected(dst)
 	rc := http.NewResponseController(w)
 	if r.ProtoMajor == 1 {
 		c, rw, err := rc.Hijack()

@@ -10,12 +10,21 @@
 <main>
 {{if .Status}}
 <h1>{{.Status}}</h1>
+{{if .Blocked}}
+<p>{{if .English}}If you share this IP address with others, their activity may have caused the block.{{else}}IP アドレスを共有している場合、ほかの利用者の通信が原因で制限されることがあります。{{end}}</p>
+<dl>
+<dt>{{if .English}}Reason{{else}}理由{{end}}</dt><dd>{{.Message}}</dd>
+<dt>{{if .English}}Block ends{{else}}解除予定{{end}}</dt>
+<dd>{{if .When.IsZero}}{{if .English}}No end date{{else}}期限なし{{end}}{{else}}<time datetime="{{.When.Format `2006-01-02T15:04:05Z07:00`}}">{{.When.Format `2006-01-02 15:04:05 MST (-0700)`}}</time>{{end}}</dd>
+{{else}}
 <p>{{.Message}}</p>
 <dl>
+{{end}}
 <dt>{{if .English}}Error code{{else}}エラーコード{{end}}</dt><dd><code>{{.Code}}</code></dd>
 <dt>{{if .English}}Client IP{{else}}クライアント IP{{end}}</dt><dd><code>{{.Client}}</code></dd>
 <dt>{{if .English}}Contact{{else}}連絡先{{end}}</dt><dd><a href="{{.Contact}}">{{.AbuseContact}}</a></dd>
 </dl>
+{{if .Blocked}}<p>{{if .English}}If you think this is a mistake, email the contact above with your IP address and the time of the block.{{else}}誤って制限されたと思われる場合は、上記の連絡先に IP アドレスと制限を確認した日時をメールでお知らせください。{{end}}</p>{{end}}
 {{template "legal-links" .}}
 {{else}}
 <header>

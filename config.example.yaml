@@ -61,10 +61,19 @@ socks5:
   allowed_ports: [80, 443] # SOCKS5 CONNECT に許可する宛先ポート
 
 autoban:
-  enabled: true # 違反回数に基づく自動 BAN
+  enabled: true # 自動 BAN を有効にする
   violations: 100 # window 内で自動 BAN が発動する違反回数
   window: 1m # 違反回数を数える期間
-  ban_duration: 1h # 自動 BAN の期間
+  trap_domains: [] # サブドメインを含め、要求を拒否して直ちに BAN する宛先
+  login_paths: [wp-login.php, xmlrpc.php] # HTTP 転送のパスの末尾と照合する名前
+  login_attempts: 30 # 宛先をまたいで数える要求回数。0 は無効
+  login_window: 10m
+  dest_attempts: 300 # 同じ利用者から同じホスト・ポートへの試行回数。0 は無効
+  dest_window: 1m
+  scan_failures: 100 # 接続に失敗した異なるホスト・ポートの組み合わせの数。0 は無効
+  scan_window: 10m
+  ban_duration: 1h # 初回の自動 BAN の期間。0 は無期限
+  max_ban_duration: 168h # 再発ごとに4倍に延ばす期間の上限。0 は延長なし
   state_file: bans.json # 自動・手動 BAN の保存先。空文字は再起動時にリセット
   exempt_cidrs: [] # 自動 BAN と利用者単位の制限を免除する範囲
 

@@ -65,13 +65,18 @@ type banList struct {
 	m       map[netip.Prefix]*banEntry
 	lengths map[int]int
 	auto    autoHeap
+	history time.Duration
 	dirty   bool
 	saveMu  sync.Mutex
 	path    string
 }
 
 func loadBans(path string) (*banList, error) {
-	b := &banList{m: make(map[netip.Prefix]*banEntry), lengths: make(map[int]int), path: path}
+	return loadBanHistory(path, 0)
+}
+
+func loadBanHistory(path string, history time.Duration) (*banList, error) {
+	b := &banList{m: make(map[netip.Prefix]*banEntry), lengths: make(map[int]int), path: path, history: history}
 	if path == "" {
 		return b, nil
 	}
@@ -88,7 +93,7 @@ func loadBans(path string) (*banList, error) {
 	}
 	now := time.Now()
 	for _, x := range list {
-		if x.Expires.IsZero() || x.Expires.After(now) {
+		if b.keep(x, now) {
 			x.Prefix = x.Prefix.Masked()
 			b.insert(x, false)
 		}
@@ -101,19 +106,48 @@ func loadBans(path string) (*banList, error) {
 }
 
 func (b *banList) contains(a netip.Addr) bool {
+	return b.matches(a, false)
+}
+
+func (b *banList) matches(a netip.Addr, exempt bool) bool {
+	return b.lookup(a, exempt, nil)
+}
+
+// Admission stops at the first match. Only the block page needs to know
+// which of several overlapping bans keeps the client blocked longest.
+func (b *banList) lookup(a netip.Addr, exempt bool, ban *Ban) bool {
 	a = a.Unmap()
 	now := time.Now()
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	found := false
 	for bits := range b.lengths {
 		p, err := a.Prefix(bits)
-		if err == nil {
-			if x := b.m[p]; x != nil && (x.Expires.IsZero() || x.Expires.After(now)) {
-				return true
+		if err != nil {
+			continue
+		}
+		x := b.m[p]
+		if x == nil || (exempt && x.Source == "auto") || (!x.Expires.IsZero() && !x.Expires.After(now)) {
+			continue
+		}
+		if ban == nil {
+			return true
+		}
+		if !found || x.Expires.IsZero() || x.Expires.After(ban.Expires) {
+			*ban = x.Ban
+			found = true
+			if x.Expires.IsZero() {
+				break
 			}
 		}
 	}
-	return false
+	return found
+}
+
+func (g *Guard) ActiveBan(a netip.Addr) Ban {
+	var ban Ban
+	g.bans.lookup(a, g.isExempt(a), &ban)
+	return ban
 }
 
 func (b *banList) drop(x *banEntry) {
@@ -149,19 +183,51 @@ func (b *banList) insert(x Ban, enforceCap bool) {
 }
 
 func (b *banList) add(p netip.Prefix, d time.Duration, reason, source string) Ban {
-	now := time.Now()
-	x := Ban{Prefix: p.Masked(), Reason: reason, Source: source, Created: now}
-	if d > 0 {
-		x.Expires = now.Add(d)
-	}
 	b.mu.Lock()
-	b.insert(x, true)
-	x = b.m[x.Prefix].Ban
+	x := b.addLocked(p.Masked(), d, reason, source)
 	b.mu.Unlock()
 	if source != "auto" {
 		b.flush()
 	}
 	return x
+}
+
+// Concurrent requests may trip several rules for a single ban.
+func (b *banList) trip(p netip.Prefix, d time.Duration, reason string) (Ban, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if old := b.m[p]; old != nil && (old.Expires.IsZero() || old.Expires.After(time.Now())) {
+		return old.Ban, false
+	}
+	return b.addLocked(p, d, "auto: "+reason, "auto"), true
+}
+
+// Expired automatic entries stay in the same heap, ahead of every live ban.
+func (b *banList) keep(x Ban, now time.Time) bool {
+	return x.Expires.IsZero() || x.Expires.After(now) ||
+		x.Source == "auto" && now.Sub(x.Expires) < b.history
+}
+
+func (b *banList) addLocked(p netip.Prefix, d time.Duration, reason, source string) Ban {
+	now := time.Now()
+	x := Ban{Prefix: p, Reason: reason, Source: source, Created: now}
+	// Created and Expires already persist the last step, including in old files.
+	if old := b.m[p]; source == "auto" && d > 0 && b.history > d && old != nil &&
+		old.Source == "auto" && !old.Expires.IsZero() && b.keep(old.Ban, now) {
+		prev := d
+		if !old.Created.IsZero() {
+			prev = max(d, old.Expires.Sub(old.Created))
+		}
+		d = b.history
+		if prev <= b.history/4 {
+			d = prev * 4
+		}
+	}
+	if d > 0 {
+		x.Expires = now.Add(d)
+	}
+	b.insert(x, true)
+	return b.m[p].Ban
 }
 
 func (b *banList) remove(p netip.Prefix) bool {
@@ -181,7 +247,7 @@ func (b *banList) expire(now time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, x := range b.m {
-		if !x.Expires.IsZero() && !x.Expires.After(now) {
+		if !b.keep(x.Ban, now) {
 			b.drop(x)
 		}
 	}

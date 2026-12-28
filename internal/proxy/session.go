@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -59,6 +60,9 @@ func (x *session) connected(c net.Conn) {
 }
 
 func (x *session) failure(r guard.Reason, err error) {
+	if x.ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+		x.server.guard.Failure(x.ci.client.Addr(), x.record.DestHost, x.record.DestPort, r)
+	}
 	// Keep the detailed dial reason for protocol replies and in the error
 	// text, but group outbound connection failures in the access log.
 	if r == guard.ConnectFailed || r == guard.ConnectTimeout {

@@ -278,6 +278,17 @@ func openTunnel(t *testing.T, s *Server, proto, target string) (io.Reader, func(
 			check(t, c.Close())
 		}
 	}
+	in, pw, cancel := openStream(t, s, proto, target)
+	_, err := io.WriteString(pw, "ping")
+	check(t, err)
+	return in, func() { check(t, pw.Close()) }, func() {
+		cancel()
+		check(t, pw.CloseWithError(context.Canceled))
+	}
+}
+
+func openStream(t *testing.T, s *Server, proto, target string) (io.ReadCloser, *io.PipeWriter, context.CancelFunc) {
+	t.Helper()
 	tc := &tls.Config{InsecureSkipVerify: true}
 	var tr http.RoundTripper
 	name := "https"
@@ -304,12 +315,7 @@ func openTunnel(t *testing.T, s *Server, proto, target string) (io.Reader, func(
 	if res.Proto != proto || res.StatusCode != 200 {
 		t.Fatal(res.Proto, res.Status)
 	}
-	_, err = io.WriteString(pw, "ping")
-	check(t, err)
-	return res.Body, func() { check(t, pw.Close()) }, func() {
-		cancel()
-		check(t, pw.CloseWithError(context.Canceled))
-	}
+	return res.Body, pw, cancel
 }
 
 func TestConnectTermination(t *testing.T) {

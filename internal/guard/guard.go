@@ -9,6 +9,7 @@ package guard
 import (
 	"bufio"
 	"context"
+	"hash/maphash"
 	"net/netip"
 	"os"
 	"sort"
@@ -62,6 +63,7 @@ const (
 	KindHTTP Kind = iota
 	KindConnect
 	KindSOCKS
+	KindLocal // in-process info tunnel, no outbound port
 )
 
 const nShards = 64
@@ -73,6 +75,7 @@ type clientState struct {
 	bwLim    *Bandwidth
 	vCount   int
 	vStart   time.Time
+	abuse    *abuseState
 	lastSeen time.Time
 	total    uint64
 	denied   uint64
@@ -114,6 +117,8 @@ type Guard struct {
 	exempt       *PrefixSet
 	self         map[netip.Addr]struct{}
 	domains      map[string]struct{}
+	traps        map[string]struct{}
+	scanSeed     maphash.Seed
 	httpPorts    map[int]bool
 	connectPorts map[int]bool
 	socksPorts   map[int]bool
@@ -153,7 +158,7 @@ func New(cfg *config.Config, selfAddrs []netip.Addr) (*Guard, error) {
 		}
 	}
 	for _, d := range cfg.ACL.DenyDomains {
-		g.addDomain(d)
+		addDomain(g.domains, d)
 	}
 	if cfg.ACL.DenyDomainsFile != "" {
 		if err := g.loadDomainFile(cfg.ACL.DenyDomainsFile); err != nil {
@@ -163,7 +168,23 @@ func New(cfg *config.Config, selfAddrs []netip.Addr) (*Guard, error) {
 	g.httpPorts = portSet(cfg.ACL.AllowedPorts)
 	g.connectPorts = portSet(cfg.ACL.ConnectPorts)
 	g.socksPorts = portSet(cfg.SOCKS5.AllowedPorts)
-	g.bans, err = loadBans(cfg.AutoBan.StateFile)
+	ab := &cfg.AutoBan
+	var history time.Duration
+	if ab.Enabled {
+		if len(ab.TrapDomains) > 0 {
+			g.traps = make(map[string]struct{})
+			for _, d := range ab.TrapDomains {
+				addDomain(g.traps, d)
+			}
+		}
+		if ab.ScanFailures > 0 {
+			g.scanSeed = maphash.MakeSeed()
+		}
+		if ab.BanDuration.Duration > 0 && ab.MaxBanDuration.Duration > ab.BanDuration.Duration {
+			history = ab.MaxBanDuration.Duration
+		}
+	}
+	g.bans, err = loadBanHistory(ab.StateFile, history)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +211,7 @@ func portSet(ports []int) map[int]bool {
 	return m
 }
 
-func (g *Guard) addDomain(d string) {
+func addDomain(domains map[string]struct{}, d string) {
 	d = strings.ToLower(strings.TrimSpace(d))
 	d = strings.TrimPrefix(d, "*.")
 	d = strings.TrimPrefix(d, ".")
@@ -199,7 +220,7 @@ func (g *Guard) addDomain(d string) {
 		d = ascii
 	}
 	if d != "" && !strings.HasPrefix(d, "#") {
-		g.domains[d] = struct{}{}
+		domains[d] = struct{}{}
 	}
 }
 
@@ -220,7 +241,7 @@ func (g *Guard) loadDomainFile(path string) error {
 		if len(fields) == 0 {
 			continue
 		}
-		g.addDomain(fields[len(fields)-1])
+		addDomain(g.domains, fields[len(fields)-1])
 	}
 	return sc.Err()
 }
@@ -292,7 +313,7 @@ func (g *Guard) AdmitConn(a netip.Addr) (release func(), r Reason) {
 	if g.denyClients.Contains(a) {
 		return nil, ClientDenied
 	}
-	if g.bans.contains(a) {
+	if g.IsBanned(a) {
 		return nil, Banned
 	}
 	if g.LogBytes(a, time.Now(), 0) {
@@ -392,6 +413,8 @@ func (g *Guard) Bandwidth(a netip.Addr) *Bandwidth {
 func (g *Guard) CheckPort(port int, k Kind) Reason {
 	var m map[int]bool
 	switch k {
+	case KindLocal:
+		return OK
 	case KindHTTP:
 		m = g.httpPorts
 	case KindConnect:
@@ -410,17 +433,24 @@ func (g *Guard) CheckDomain(host string) Reason {
 	if strings.EqualFold(strings.TrimSuffix(host, "."), strings.TrimSuffix(g.cfg.Server.VisibleHostname, ".")) {
 		return SelfDenied
 	}
-	if len(g.domains) == 0 {
-		return OK
+	if matchesDomain(g.domains, host) {
+		return DomainDenied
+	}
+	return OK
+}
+
+func matchesDomain(domains map[string]struct{}, host string) bool {
+	if len(domains) == 0 {
+		return false
 	}
 	h := strings.TrimSuffix(strings.ToLower(host), ".")
 	for {
-		if _, ok := g.domains[h]; ok {
-			return DomainDenied
+		if _, ok := domains[h]; ok {
+			return true
 		}
 		i := strings.IndexByte(h, '.')
 		if i < 0 {
-			return OK
+			return false
 		}
 		h = h[i+1:]
 	}
@@ -513,36 +543,25 @@ func (g *Guard) AcquireDial(ip netip.Addr) (func(), *Bandwidth, Reason) {
 }
 
 // Violation records an abusive event and bans the client prefix once it
-// exceeds autoban.violations within autoban.window.
+// reaches autoban.violations within autoban.window.
 func (g *Guard) Violation(a netip.Addr, r Reason) {
-	ab := g.cfg.AutoBan
-	if !ab.Enabled || g.isExempt(a) {
+	ab := &g.cfg.AutoBan
+	if !ab.Enabled || ab.Violations <= 0 || g.isExempt(a) {
 		return
 	}
-	key := g.ClientKey(a)
-	now := time.Now()
-	sh, st := g.client(key, now)
-	if st == nil {
-		sh.mu.Unlock()
-		return
-	}
-	if now.Sub(st.vStart) > ab.Window.Duration {
-		st.vStart = now
-		st.vCount = 0
-	}
-	st.vCount++
-	trip := st.vCount == ab.Violations
-	if trip {
-		st.vCount = 0
-		st.vStart = now
-	}
-	sh.mu.Unlock()
-	if trip {
-		b := g.Ban(g.KeyPrefix(a), ab.BanDuration.Duration, "auto: "+string(r), "auto")
-		if g.OnBan != nil && b.Source == "auto" {
-			g.OnBan(b)
+	g.observe(a, func(st *clientState, now time.Time) string {
+		if now.Sub(st.vStart) > ab.Window.Duration {
+			st.vStart = now
+			st.vCount = 0
 		}
-	}
+		st.vCount++
+		if st.vCount == ab.Violations {
+			st.vCount = 0
+			st.vStart = now
+			return string(r)
+		}
+		return ""
+	})
 }
 
 // Ban adds or replaces a ban. d <= 0 means permanent.
@@ -552,7 +571,7 @@ func (g *Guard) Ban(p netip.Prefix, d time.Duration, reason, source string) Ban 
 
 func (g *Guard) Unban(p netip.Prefix) bool  { return g.bans.remove(p) }
 func (g *Guard) Bans() []Ban                { return g.bans.list() }
-func (g *Guard) IsBanned(a netip.Addr) bool { return g.bans.contains(a) }
+func (g *Guard) IsBanned(a netip.Addr) bool { return g.bans.matches(a, g.isExempt(a)) }
 func (g *Guard) GlobalConns() int64         { return g.global.Load() }
 func (g *Guard) FlushBans() error           { return g.bans.flush() }
 
@@ -638,7 +657,7 @@ func (g *Guard) Run(ctx context.Context) {
 				sh := &g.clients[i]
 				sh.mu.Lock()
 				for k, st := range sh.m {
-					if st.conns == 0 && now.Sub(st.lastSeen) > idle {
+					if st.conns == 0 && now.Sub(st.lastSeen) > idle && (st.abuse == nil || !now.Before(st.abuse.until)) {
 						delete(sh.m, k)
 					}
 				}

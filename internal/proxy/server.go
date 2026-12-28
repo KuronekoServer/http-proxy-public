@@ -45,6 +45,7 @@ type Server struct {
 	cert              *certReloader
 	logs              *accesslog.Logger
 	refusals          refusals
+	blocked           blockedPages
 	ready             chan struct{}
 	endpoints         map[string][]string
 	live              sync.Map // connection id -> close function
@@ -96,7 +97,7 @@ func newServer(c *config.Config, self []netip.Addr) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: c, guard: g, stats: stats.New(), loc: c.Location(), ready: make(chan struct{}), endpoints: make(map[string][]string), grace: 10 * time.Second}
-	if len(c.Listen.HTTPS)+len(c.Listen.HTTP3)+len(c.Listen.SOCKS5TLS) > 0 || (c.Dashboard.Enabled && c.Dashboard.TLS) {
+	if c.TLS.CertFile != "" && c.TLS.KeyFile != "" {
 		if s.cert, err = newCertReloader(c.TLS.CertFile, c.TLS.KeyFile); err != nil {
 			return nil, err
 		}
@@ -177,14 +178,13 @@ func addr(a net.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(p.Addr().Unmap().WithZone(""), p.Port())
 }
 
-func (s *Server) admit(name string, remote, local net.Addr, closeConn func()) (*connection, func()) {
+func (s *Server) admit(name string, remote, local net.Addr, closeConn func()) (*connection, func(), guard.Reason) {
 	a := addr(remote)
 	release, r := s.guard.AdmitConn(a.Addr())
 	if r != guard.OK {
 		s.stats.Deny(string(r))
-		closeConn()
 		s.refuse(name, r, a, addr(local), time.Now())
-		return nil, nil
+		return nil, nil, r
 	}
 	ci := &connection{id: s.stats.NewID(), name: name, client: a, local: addr(local)}
 	ci.close = func() { ci.retire(); closeConn() }
@@ -195,7 +195,7 @@ func (s *Server) admit(name string, remote, local net.Addr, closeConn func()) (*
 		s.live.Delete(ci.id)
 		release()
 		s.stats.ConnClosed(name)
-	}
+	}, guard.OK
 }
 
 type trackedConn struct {
@@ -225,8 +225,11 @@ func (l *guardedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		ci, done := l.s.admit(l.name, raw.RemoteAddr(), raw.LocalAddr(), func() { _ = raw.Close() })
+		ci, done, reason := l.s.admit(l.name, raw.RemoteAddr(), raw.LocalAddr(), func() { _ = raw.Close() })
 		if ci == nil {
+			if !l.s.showBlocked(raw, l.name, reason) {
+				raw.Close()
+			}
 			continue
 		}
 		c := &trackedConn{raw, ci, sync.OnceFunc(done)}
@@ -319,8 +322,9 @@ func (s *Server) udp(pc net.PacketConn) (endpoint, error) {
 				return err
 			}
 			closeConn := func() { _ = c.CloseWithError(0, "") }
-			ci, done := s.admit("http3", c.RemoteAddr(), c.LocalAddr(), closeConn)
+			ci, done, _ := s.admit("http3", c.RemoteAddr(), c.LocalAddr(), closeConn)
 			if ci == nil {
+				closeConn()
 				continue
 			}
 			ci.peer = c.RemoteAddr
@@ -365,6 +369,7 @@ func (s *Server) maintain(ctx context.Context) {
 			return
 		case now := <-tick.C:
 			s.flushRefusals(now)
+			s.blocked.sweep(now)
 			s.quicPeers.Range(func(_, v any) bool {
 				ci := v.(*connection)
 				if addr(ci.peer()) != ci.client {
@@ -423,6 +428,7 @@ func (s *Server) Serve(ctx context.Context) (err error) {
 		s.grace = 0
 	case err = <-failures:
 	}
+	s.blocked.sweep(time.Time{})
 	drain, stop := context.WithTimeout(context.Background(), s.grace)
 	defer stop()
 	var shutting sync.WaitGroup

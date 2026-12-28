@@ -37,7 +37,7 @@ func socksReply(c net.Conn, code byte, bound netip.AddrPort) error {
 
 func socksCode(err error) byte {
 	switch reasonOf(err, guard.ConnectFailed) {
-	case guard.DestIPDenied, guard.SelfDenied, guard.DomainDenied, guard.DestBusy, guard.DestRateLimited:
+	case guard.Banned, guard.PortDenied, guard.DestIPDenied, guard.SelfDenied, guard.DomainDenied, guard.DestBusy, guard.DestRateLimited:
 		return 2
 	case guard.DNSFailure, guard.ConnectTimeout:
 		return 4
@@ -163,18 +163,13 @@ func (s *Server) socks(raw *trackedConn) {
 	x.target(host, port)
 	x.record.URL = accesslog.BoundTarget(net.JoinHostPort(host, strconv.Itoa(port)))
 	x.active.SetTarget(x.record.URL)
-	if r := s.guard.CheckPort(port, guard.KindSOCKS); r != guard.OK {
-		deny(2, r, nil)
-		return
-	}
 	c.SetDeadline(time.Now().Add(s.cfg.Limits.ConnectTimeout.Duration + s.cfg.Limits.HeaderTimeout.Duration))
-	dst, err := s.dialer.Dial(x.ctx, host, port)
+	dst, err := x.tunnelTarget(guard.KindSOCKS)
 	if err != nil {
 		deny(socksCode(err), reasonOf(err, guard.ConnectFailed), err)
 		return
 	}
 	defer dst.Close()
-	x.connected(dst)
 	if err := socksReply(c, 0, addr(dst.LocalAddr())); err != nil {
 		x.failure(guard.ClientClosed, err)
 		return

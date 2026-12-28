@@ -138,6 +138,7 @@ var statusJapanese = map[int]string{
 
 type pageData struct {
 	config.Server
+	Blocked                          bool
 	Style                            template.CSS
 	Lang, Name, Description          string
 	Status, Message, Client, Contact string
@@ -147,6 +148,25 @@ type pageData struct {
 	RetentionDays                    int
 	When                             time.Time
 	Version                          string
+}
+
+// Only fixed categories may reach the public page, never an operator's note.
+func blockReason(b guard.Ban) pageText {
+	if b.Source != "auto" {
+		return pageText{"運営者による利用制限", "Blocked by the operator"}
+	}
+	switch b.Reason {
+	case "auto: TRAP_DOMAIN":
+		return pageText{"接続が禁止されているサイトへのアクセス", "Connection to a prohibited site"}
+	case "auto: LOGIN_ATTEMPTS":
+		return pageText{"ログインの繰り返し", "Repeated login attempts"}
+	case "auto: DEST_ATTEMPTS":
+		return pageText{"同じ宛先へのアクセスの集中", "Concentrated access to one destination"}
+	case "auto: SCAN":
+		return pageText{"多数の宛先への接続失敗", "Failed connections to many destinations"}
+	default:
+		return pageText{"違反の繰り返し", "Too many violations"}
+	}
 }
 
 func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reason guard.Reason, msg pageText) {
@@ -165,6 +185,13 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 	w.Header().Set("Content-Security-Policy", pageCSP)
 	w.Header().Add("Vary", "Accept-Language")
 	w.Header().Set("Content-Language", lang)
+	var ban guard.Ban
+	if reason == guard.Banned {
+		ban = s.guard.ActiveBan(x.ci.client.Addr())
+		if !ban.Expires.IsZero() {
+			w.Header().Set("Retry-After", ban.Expires.UTC().Format(http.TimeFormat))
+		}
+	}
 	x.record.Status = code
 	w.WriteHeader(code)
 	if r.Method == http.MethodHead {
@@ -191,6 +218,12 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 		}
 	} else {
 		title := pageText{statusJapanese[code], http.StatusText(code)}
+		if reason == guard.Banned || reason == guard.ClientDenied {
+			data.Blocked = true
+			title = pageText{"この IP アドレスからはプロキシを利用できません", "This IP address is blocked from using this proxy"}
+			msg = blockReason(ban)
+			data.When = ban.Expires.In(s.loc)
+		}
 		if reason == guard.LogQuota {
 			title = pageText{"アクセスログの上限超過", "Daily access log limit reached"}
 		}
@@ -215,6 +248,10 @@ func (x *session) info(w http.ResponseWriter, r *http.Request) {
 	default:
 		x.render(w, r, http.StatusOK, guard.OK, pageText{})
 	}
+}
+
+func (s *Server) proxyStatus(w http.ResponseWriter, kind string, reason guard.Reason) {
+	w.Header().Set("Proxy-Status", fmt.Sprintf("%q; error=%s; details=%q", s.cfg.Server.VisibleHostname, kind, reason))
 }
 
 func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Reason, err error) {
@@ -243,12 +280,17 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 	case guard.UpstreamError:
 		status, kind, msg = 502, "http_protocol_error", pageText{"接続先との通信に失敗しました。", "Communication with the destination failed."}
 	}
-	drop := reason == guard.Banned || reason == guard.ReqRateLimited || reason == guard.LogQuota || x.server.guard.IsBanned(x.ci.client.Addr())
+	banned := reason == guard.Banned || x.server.guard.IsBanned(x.ci.client.Addr())
+	drop := banned || reason == guard.ReqRateLimited || reason == guard.LogQuota
 	if r.ProtoMajor == 1 && (drop || r.ContentLength != 0) {
 		w.Header().Set("Connection", "close")
 		r.Close = true
 	}
-	w.Header().Set("Proxy-Status", fmt.Sprintf("%q; error=%s; details=%q", x.server.cfg.Server.VisibleHostname, kind, reason))
+	x.server.proxyStatus(w, kind, reason)
+	// A failure can itself trip a ban. Preserve its original log and Proxy-Status.
+	if banned {
+		status, reason = http.StatusForbidden, guard.Banned
+	}
 	x.render(w, r, status, reason, msg)
 	if drop && r.ProtoMajor >= 2 && x.ci.closing.CompareAndSwap(false, true) {
 		// Allow the final stream response to leave before closing the transport.

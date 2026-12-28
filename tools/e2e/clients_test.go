@@ -132,10 +132,14 @@ func rejected(t *testing.T, ip, result string) event {
 	t.Helper()
 	c := dial(t, ip)
 	defer c.Close()
-	// Send nothing. A request-level denial or header timeout must not pass.
-	n, err := c.Read(make([]byte, 1))
-	if n != 0 || err != io.EOF {
-		t.Fatalf("%s: expected immediate EOF, got %d, %v", result, n, err)
+	br := bufio.NewReader(c)
+	if result == "DENIED_BANNED" {
+		_, err := fmt.Fprintf(c, "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", plain)
+		check(t, err)
+		response(t, br, 403, result)
+	}
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("%s: expected EOF, got %v", result, err)
 	}
 	return event{"http", "", "ACCEPT", c.LocalAddr().String(), "", "", result, 0}
 }

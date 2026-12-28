@@ -66,6 +66,10 @@ func start(t *testing.T, c *config.Config) (*Server, func()) {
 	// Only tests omit host interface addresses. Production always calls New.
 	s, err := newServer(c, nil)
 	check(t, err)
+	return startServer(t, s)
+}
+func startServer(t *testing.T, s *Server) (*Server, func()) {
+	t.Helper()
 	s.grace = 250 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

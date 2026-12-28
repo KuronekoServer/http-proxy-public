@@ -99,8 +99,12 @@ func TestAcceptRejectionLog(t *testing.T) {
 	s, stop := start(t, cfg)
 	s.guard.Ban(netip.MustParsePrefix("127.0.0.1/32"), time.Minute, "test", "manual")
 	c := dial(t, s, "http")
-	if _, err := c.Read(make([]byte, 1)); err != io.EOF {
-		t.Fatalf("expected EOF before sending a request, got %v", err)
+	_, err := fmt.Fprint(c, "GET / HTTP/1.1\r\nHost: proxy.example.com\r\n\r\n")
+	check(t, err)
+	br := bufio.NewReader(c)
+	body(t, readResponse(t, br, 403))
+	if _, err := br.ReadByte(); err != io.EOF {
+		t.Fatalf("expected EOF after refusal, got %v", err)
 	}
 	stop()
 	n := 0

@@ -171,12 +171,21 @@ type ACL struct {
 }
 
 type AutoBan struct {
-	Enabled     bool     `yaml:"enabled"`
-	Violations  int      `yaml:"violations"`
-	Window      Duration `yaml:"window"`
-	BanDuration Duration `yaml:"ban_duration"`
-	StateFile   string   `yaml:"state_file"`
-	ExemptCIDRs []string `yaml:"exempt_cidrs"`
+	Enabled        bool     `yaml:"enabled"`
+	Violations     int      `yaml:"violations"`
+	Window         Duration `yaml:"window"`
+	TrapDomains    []string `yaml:"trap_domains"`
+	LoginPaths     []string `yaml:"login_paths"`
+	LoginAttempts  int      `yaml:"login_attempts"`
+	LoginWindow    Duration `yaml:"login_window"`
+	DestAttempts   int      `yaml:"dest_attempts"`
+	DestWindow     Duration `yaml:"dest_window"`
+	ScanFailures   int      `yaml:"scan_failures"`
+	ScanWindow     Duration `yaml:"scan_window"`
+	BanDuration    Duration `yaml:"ban_duration"`
+	MaxBanDuration Duration `yaml:"max_ban_duration"`
+	StateFile      string   `yaml:"state_file"`
+	ExemptCIDRs    []string `yaml:"exempt_cidrs"`
 }
 
 type SOCKS5 struct {
@@ -243,6 +252,9 @@ func Default() *Config {
 			Enabled:     true,
 			Violations:  100,
 			Window:      Duration{time.Minute},
+			LoginWindow: Duration{10 * time.Minute},
+			DestWindow:  Duration{time.Minute},
+			ScanWindow:  Duration{10 * time.Minute},
 			BanDuration: Duration{time.Hour},
 			StateFile:   "bans.json",
 		},
@@ -400,8 +412,40 @@ func (c *Config) Validate() error {
 	if c.Log.RetentionDays < 0 {
 		add("log.retention_days: negative value")
 	}
-	if c.AutoBan.Enabled && (c.AutoBan.Violations <= 0 || c.AutoBan.Window.Duration <= 0 || c.AutoBan.BanDuration.Duration < 0) {
-		add("autoban: violations and window must be positive")
+	ab := c.AutoBan
+	if ab.Enabled && ab.BanDuration.Duration < 0 {
+		add("autoban.ban_duration: negative value")
+	}
+	if d := ab.MaxBanDuration.Duration; d < 0 || d > 0 && d < ab.BanDuration.Duration {
+		add("autoban.max_ban_duration: must be zero or at least ban_duration")
+	}
+	for _, rule := range []struct {
+		count, window string
+		n             int
+		d             Duration
+	}{
+		{"violations", "window", ab.Violations, ab.Window},
+		{"login_attempts", "login_window", ab.LoginAttempts, ab.LoginWindow},
+		{"dest_attempts", "dest_window", ab.DestAttempts, ab.DestWindow},
+		{"scan_failures", "scan_window", ab.ScanFailures, ab.ScanWindow},
+	} {
+		if !ab.Enabled && rule.count == "violations" {
+			continue
+		}
+		if rule.n < 0 {
+			add("autoban.%s: negative value", rule.count)
+		}
+		if rule.d.Duration < 0 || rule.n > 0 && rule.d.Duration == 0 {
+			add("autoban.%s: must be positive when %s is enabled", rule.window, rule.count)
+		}
+	}
+	if ab.ScanFailures > MaxScanFailures {
+		add("autoban.scan_failures: must not exceed %d", MaxScanFailures)
+	}
+	for _, path := range ab.LoginPaths {
+		if strings.TrimSpace(path) == "" || strings.Contains(path, "/") {
+			add("autoban.login_paths: expected a non-empty path segment, got %q", path)
+		}
 	}
 	if c.Log.Dir == "" {
 		add("log.dir is required")
@@ -411,6 +455,9 @@ func (c *Config) Validate() error {
 	}
 	return errors.Join(errs...)
 }
+
+// MaxScanFailures bounds the number of distinct destination hashes per client.
+const MaxScanFailures = 1024
 
 // ParsePrefix accepts "1.2.3.0/24", "2001:db8::/32" or a single address.
 func ParsePrefix(s string) (netip.Prefix, error) {
