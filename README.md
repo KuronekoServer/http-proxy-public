@@ -10,11 +10,11 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から、v0.4.0 の Linux amd64・arm64 向けの tar.gz または Ubuntu 向けの .deb をダウンロードできます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で Linux amd64・arm64 向けの tar.gz、Ubuntu 向けの .deb、RHEL 系向けの RPM から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
-GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実行します。次の例は tar.gz 用です。Ubuntu で .deb を使う場合は `format=deb` に変更します。いずれかの検証に失敗した場合はインストールを中止してください。
+GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実行します。`ver` は対象ファイルがあるリリースに合わせます。次の例は tar.gz 用です。Ubuntu では `format=deb`、AlmaLinux・Rocky Linux・RHEL 9 / 10 では `format=rpm` に変更します。いずれかの検証に失敗した場合はインストールを中止してください。
 
 ```bash
 set -euo pipefail
@@ -29,6 +29,7 @@ esac
 case "$format" in
   tar) asset="kproxy_${ver}_linux_${arch}.tar.gz" ;;
   deb) asset="kproxy_${ver}-1_${arch}.deb" ;;
+  rpm) asset="kproxy-${ver}-1.$(uname -m).rpm" ;;
 esac
 gh release download "v$ver" -R "$repo" -p SHA256SUMS -p "$asset"
 for file in SHA256SUMS "$asset"; do
@@ -51,6 +52,18 @@ cp config.example.yaml config.yaml
 ```
 
 ローカルで試す場合は `kproxy serve -config config.yaml` を実行します。常駐させる場合は同梱の `deploy/kproxy.service` と下記の systemd 手順を使います。
+
+### RPM（AlmaLinux・Rocky Linux・RHEL 9 / 10）
+
+x86_64 と aarch64 に対応し、9 と 10 で同じ RPM を使います。EL8 は対象外です。上の手順で `format=rpm` を選び、RPM と `SHA256SUMS` のビルド証明とチェックサムを確認してから実行します。
+
+```bash
+sudo dnf install "./$asset"
+/usr/bin/kproxy version
+sudoedit /etc/kproxy/config.yaml
+```
+
+初回は無効・停止状態です。待受と利用元はループバックに限り、管理画面は無効です。`server.abuse_contact`、運営者名、待受と `acl.allow_client_cidrs` を確認してから `sudo systemctl enable --now kproxy` で起動します。更新時も新しい RPM を同じ手順で検証します。[更新と削除時のデータの扱い](docs/PACKAGING.md#rpm)
 
 ### .deb
 
@@ -204,7 +217,7 @@ dashboard:
 
 ### systemd（tar.gz・手動ビルドの場合）
 
-.deb 版には専用のユニットが含まれます。以下は tar.gz または手動ビルドのバイナリ向けの手順です。
+.deb 版と RPM 版には専用のユニットが含まれます。以下は tar.gz または手動ビルドのバイナリ向けの手順です。
 
 専用の `kproxy` ユーザーとグループを用意します。バイナリを `/usr/local/bin/kproxy`、設定を `/etc/kproxy/config.yaml` に配置し、必要な設定・証明書・鍵を `kproxy` から読み取れるようにします。設定例の相対パス `logs` と `bans.json` は作業ディレクトリの `/var/lib/kproxy` が基準です。.deb 版と同じ `/var/log/kproxy` を使う場合は [公開運用手順の tar.gz 用 drop-in](docs/DEPLOY.md#targz-を選んだ場合) を設定します。
 

@@ -40,11 +40,7 @@ endif
 override_dh_auto_install:
 	install -Dm755 .build/kproxy $(DEST)/usr/bin/kproxy
 	mkdir -p $(DEST)/etc/kproxy
-	sed -e 's|^  dir: logs |  dir: /var/log/kproxy |' \
-	    -e 's|^  state_file: bans.json |  state_file: /var/lib/kproxy/bans.json |' \
-	    -e 's|^  cert_file: "" |  cert_file: /etc/kproxy/cert.pem |' \
-	    -e 's|^  key_file: "" |  key_file: /etc/kproxy/key.pem |' \
-	    config.example.yaml > $(DEST)/etc/kproxy/config.yaml
+	sed -f packaging/config.sed config.example.yaml > $(DEST)/etc/kproxy/config.yaml
 
 override_dh_installsystemd:
 	dh_installsystemd --no-enable --no-start --restart-after-upgrade

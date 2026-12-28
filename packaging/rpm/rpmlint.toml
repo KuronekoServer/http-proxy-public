@@ -1,0 +1,9 @@
+Filters = [
+    # Releases use GitHub provenance and SHA256SUMS, without an RPM signing key.
+    'no-signature$',
+    # The same CGO_ENABLED=0 executable ships in the tarball and on both EL versions.
+    'statically-linked-binary /usr/bin/kproxy$',
+    # Only root and the service group may read settings, logs and client state.
+    'non-readable /etc/kproxy/config\.yaml 640$',
+    'non-standard-dir-perm /(etc|var/lib|var/log)/kproxy 750$',
+]

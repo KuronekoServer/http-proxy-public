@@ -1,0 +1,72 @@
+name: RPM package
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Build native RPM
+        shell: bash
+        run: |
+          version=0.4.0
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME == v* ]]; then version=${GITHUB_REF_NAME#v}; fi
+          bash packaging/build-release.sh "$version" "$(dpkg --print-architecture)" --rpm-only
+      - name: Run rpmlint
+        run: |
+          docker run --rm -v "$PWD/dist/release:/packages:ro" -v "$PWD/packaging/rpm:/lint:ro" \
+            fedora:44 bash -ec 'dnf -y install rpmlint && rpmlint -c /lint/rpmlint.toml /packages/*.rpm'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-${{ matrix.runner }}
+          path: dist/release/*.rpm
+          if-no-files-found: error
+          compression-level: 0
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        image:
+          - almalinux/9-init
+          - almalinux/10-init
+          - rockylinux/rockylinux:9-ubi-init
+          - rockylinux/rockylinux:10-ubi-init
+          - registry.access.redhat.com/ubi9/ubi-init
+          - registry.access.redhat.com/ubi10/ubi-init
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rpm-${{ matrix.runner }}
+          path: packages
+      - name: Exercise installation, restart and removal under systemd
+        shell: bash
+        run: |
+          sed -f packaging/config.sed config.example.yaml > packages/default.yaml
+          cid=$(docker run -d --privileged --cgroupns=private --tmpfs /run --tmpfs /tmp \
+            -e container=docker -v "$PWD/packages:/packages:ro" "${{ matrix.image }}" /sbin/init)
+          trap 'docker rm -f "$cid"' EXIT
+          docker exec -i "$cid" bash -s < packaging/rpm/test.sh

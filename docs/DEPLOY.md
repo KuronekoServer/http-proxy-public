@@ -2,6 +2,28 @@
 
 Ubuntu 24.04 LTS の専用サーバーを使う例です。一般利用者に HTTPS プロキシを 8443/TCP、HTTP/3 プロキシを 8443/UDP で公開します。管理画面は 127.0.0.1:9090 に置き、SSH でアクセスします。コマンドは Bash 用です。例のホスト名、メールアドレス、利用方針の URL、検証端末の IP は実際の値に置き換えてください。
 
+### AlmaLinux・Rocky Linux・RHEL 9 / 10 での違い
+
+- 手順 3 では [README のダウンロードと検証](../README.md#ダウンロードと検証) で `format=rpm` を選び、検証した RPM を `sudo dnf install "./$asset"` で導入します。設定、ログ、状態の保存先と systemd ユニットは .deb と共通です。時刻同期には `chronyd.service` を使います。
+- 443 など 1024 未満のポートで待ち受ける場合も、同梱ユニットは `kproxy` ユーザーに `CAP_NET_BIND_SERVICE` を与えます。root で起動したり、バイナリに `setcap` を実行したりする必要はありません。待受とファイアウォールの両方でポート番号を変更します。
+- RPM は SELinux ポリシーを同梱しません。標準の targeted ポリシーで専用のドメイン遷移がない場合は `unconfined_service_t` が想定されます。[Red Hat の例](https://docs.redhat.com/documentation/red_hat_enterprise_linux/9/pdf/using_selinux/red_hat_enterprise_linux-9-using_selinux-en-us.pdf#page=76) を参考に、起動後に `ps -C kproxy -o label,user,comm` で実際のコンテキストを確認します。**Enforcing モードでの動作は未検証です。** 起動や通信に失敗したら `sudo ausearch -m AVC -ts recent` で拒否記録を確認します。
+
+手順 6 で firewalld を使う場合は、下記の nftables 全体設定や `nftables.service` 用の drop-in は適用しません。コンソールと SSH セッションを確保し、公開側のゾーンを確認します。次は SSH が 22/TCP、公開側が `public` の例です。`--reload` で一時的な許可が失われるため、SSH を含む必要なルールが永続設定にあることを先に確認します。
+
+```bash
+sudo firewall-cmd --get-active-zones
+zone=public
+sudo firewall-cmd --zone="$zone" --list-all
+sudo firewall-cmd --permanent --zone="$zone" --add-service=ssh
+sudo firewall-cmd --permanent --zone="$zone" --add-port=8443/tcp
+sudo firewall-cmd --permanent --zone="$zone" --add-port=8443/udp
+sudo firewall-cmd --permanent --zone="$zone" --list-all
+sudo firewall-cmd --reload
+sudo firewall-cmd --zone="$zone" --list-all
+```
+
+別端末で SSH の再接続を試し、管理画面の 9090 を含め不要な受信許可が残っていないことを確認します。HTTP/3 を使わない場合は UDP の行を省きます。この例は受信ポートの許可だけです。手順 6 の送信元別レート制限と `kproxy` UID 専用の送信制限（応答・DNS の例外、内部宛ての拒否、外向き TCP 80/443 の限定）は再現できません。これらも必要な場合は nftables に管理を統一し、手順 6 のルールを実環境の DNS・SSH に合わせて検証します。[firewall-cmd の使い方](https://firewalld.org/documentation/utilities/firewall-cmd.html)
+
 ## 1. サーバーと DNS
 
 - 小規模な試験公開は 2 vCPU、4 GiB RAM、40 GiB 程度の SSD を出発点にします。これは収容数の保証ではありません。TLS・QUIC の CPU 使用率、同時接続、回線の送受信、ログの実測量を見て増強します。ログ領域はピーク時の日次容量 × 保存日数に、監査ログ、調査用コピー、空き容量の余裕を足して確保します。

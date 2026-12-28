@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- AlmaLinux・Rocky Linux・RHEL 9 / 10 向けの RPM（x86_64・aarch64）を GitHub Releases の配布物に追加しました。
+
 ### Changed
 
 - 同意前にブラウザーで `http://` のサイトを開いた場合、同意後に元のサイトへのリンクを表示し、1秒後に自動で戻るようにしました。

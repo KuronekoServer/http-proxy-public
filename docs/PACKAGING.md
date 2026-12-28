@@ -6,13 +6,30 @@
 
 1. **CI** で checks、race、integration、load、linux の両アーキテクチャ、govulncheck が成功していることを確認します。integration は curl の対応機能をログに出し、HTTP/3 CONNECT は常に Go クライアントでも検査します。両試験のネットワークは Linux の名前空間内の lo のみです。上流の `11.0.0.1/32` はローカル経路で、ホストのインターフェースには割り当てません。上流に許可するのは試験中に確保したポートのみです。実バイナリの `deny_private_destinations` は有効です。
 2. **load** のジョブサマリーで 48 並列・計 5,760 件のプロトコル別 p99 と失敗数を確認します。失敗率の上限は各 0.1%、ピーク RSS は 256 MiB です。アイドル接続の期限後に接続・セッションは 0、goroutine 増加は 3 以内、FD 増加はログファイル 1 本分までとします。ヘッダー未完了の 64 接続を保持し、超過 16 件が拒否される間も別 IP の HTTP 要求が 1 秒以内に成功することを検査します。この値は同一ランナー内の回帰試験用です。実運用の収容数は別途計測してください。
-3. **Ubuntu package** で既存の PPA ソースからの再ビルド・lintian・インストール・更新・削除が成功していることを確認します。**GitHub Release** では verify、build (amd64 / arm64)、checksums が成功し、`kproxy-release` に tar.gz 2 個、.deb 2 個、`SHA256SUMS` があることを確認します。タグ前は attest と publish がスキップされます。初回以降はプレビュー版番号もリリースに合わせて更新してください。
+3. **Ubuntu package** で既存の PPA ソースからの再ビルド・lintian・インストール・更新・削除、**RPM package** で両アーキテクチャのビルド・rpmlint と各環境のサービス試験が成功していることを確認します。
+4. **GitHub Release** では verify、build (amd64 / arm64)、checksums が成功し、`kproxy-release` に tar.gz、.deb、RPM が各 2 個と `SHA256SUMS` があることを確認します。タグ前は attest と publish がスキップされます。リリース時は `git grep -n -F 0.4.0` で旧版の記載を探し、各ワークフローのプレビュー版番号、導入例、Debian と RPM の変更履歴を更新します。
 
-[配布用ビルド](../packaging/build-release.sh) は Ubuntu 24.04 の x64 と Arm64 ランナーで各ネイティブ版を作ります。`ubuntu-24.04-arm` が利用できない場合は、組織のランナー設定または同等の Arm64 ランナーを用意してから公開してください。両形式で展開後の `kproxy version` を検査します。GitHub 用 .deb は `pkg.kproxy.github` ビルドプロファイルで setup-go の最新安定版を使い、dpkg 管理外の Go に Debian のソースパッケージ名を付けません。通常の PPA では従来どおり Ubuntu パッケージの Go を使い、`Static-Built-Using` にそのソースと版を記録します。
+[配布用ビルド](../packaging/build-release.sh) は Ubuntu 24.04 の x64 と Arm64 ランナーで各ネイティブ版を作ります。`ubuntu-24.04-arm` が利用できない場合は、組織のランナー設定または同等の Arm64 ランナーを用意してから公開してください。3 形式とも展開後の `kproxy version` を検査します。GitHub 用 .deb は `pkg.kproxy.github` ビルドプロファイルで setup-go の最新安定版を使い、dpkg 管理外の Go に Debian のソースパッケージ名を付けません。通常の PPA では従来どおり Ubuntu パッケージの Go を使い、`Static-Built-Using` にそのソースと版を記録します。
 
 GitHub の .deb は系列を分けず、最初の Debian リビジョンを `0.4.0-1` とします。PPA は系列ごとに別のソースを登録するため `0.4.0-0ppa1~noble1` のように系列名を含めます。同じ upstream 版では `-1` の方が新しい扱いになるため、GitHub 版から同じ版の PPA に自動で切り替わることはありません。
 
-タグ後は自動発行の `GITHUB_TOKEN` と OIDC で 5 ファイルにビルド証明を付け、同一の Actions 成果物から正式公開します。追加の secret は不要です。公開後に [README の検証・導入手順](../README.md) で、`gh attestation verify` のリポジトリ、ワークフロー、タグと SHA-256 を照合してください。PPA は別ワークフローです。未設定時は configuration の notice と upload のスキップを確認します。
+タグ後は自動発行の `GITHUB_TOKEN` と OIDC で 7 ファイルにビルド証明を付け、同一の Actions 成果物から正式公開します。追加の secret は不要です。公開後に [README の検証・導入手順](../README.md) で、`gh attestation verify` のリポジトリ、ワークフロー、タグと SHA-256 を照合してください。PPA は別ワークフローです。未設定時は configuration の notice と upload のスキップを確認します。
+
+## RPM
+
+AlmaLinux・Rocky Linux・RHEL 9 / 10 向けに `kproxy-0.4.0-1.x86_64.rpm` と `kproxy-0.4.0-1.aarch64.rpm` を作ります。系列ごとの接尾辞は付けません。EL8 はサポート対象外です。
+
+Ubuntu 24.04 に Docker、binutils、Go の最新安定版を用意し、対象コミットで `bash packaging/build-release.sh 0.4.0 "$(dpkg --print-architecture)" --rpm-only` を実行します。`HEAD` から tar.gz と同じ静的バイナリ（`CGO_ENABLED=0`）を作り、AlmaLinux 9 コンテナ内で [spec](../packaging/rpm/kproxy.spec) を使って `rpmbuild -bb` を実行します。展開したバイナリの版と内容を照合し、RPM を `dist/release/` に出力します。.deb と設定の[パス置換](../packaging/config.sed)、ユニット、マニュアルを共有します。
+
+[RPM package](../.github/workflows/rpm.yml) は push・PR ごとに rpmlint を実行します。[除外する指摘](../packaging/rpm/rpmlint.toml) は静的リンク、設定と保存先の読み取り制限、RPM 署名の欠如です。配布元は GitHub のビルド証明で確認します。各アーキテクチャの同じ RPM を AlmaLinux・Rocky Linux・Red Hat UBI の 9 / 10 の init イメージで試験します。systemd を PID 1 として、初回の無効・停止、停止中と稼働中の再インストール、既定設定での `/robots.txt` の応答、PID の変更、設定と証跡の保持、削除後のログ検証を確認します。RHEL 実機や SELinux Enforcing での試験は含みません。
+
+更新時は [README](../README.md#ダウンロードと検証) と同じ手順で新しい RPM を検証し、`sudo dnf upgrade "./$asset"` を実行します。稼働中の場合だけ再起動します。`/etc/kproxy/config.yaml` は `%config(noreplace)` です。編集済みの設定を維持し、配布側にも変更がある場合は `.rpmnew` と比較して必要な項目を取り込みます。
+
+`sudo dnf remove kproxy` はサービスを停止し、変更した設定を `/etc/kproxy/config.yaml.rpmsave` に退避します。ログ、状態、専用アカウントは残ります。RPM に purge はありません。**以下は証跡、BAN、同意記録、証明書や秘密鍵を含む設定を削除します。** パッケージの削除後、保全と復元を確認し、不要になった場合だけ実行してください。
+
+```bash
+sudo rm -rf -- /var/log/kproxy /var/lib/kproxy /etc/kproxy
+```
 
 ## Ubuntu PPA
 

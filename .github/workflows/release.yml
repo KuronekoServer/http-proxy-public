@@ -63,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential debhelper tzdata
-      - name: Build and check native tarball and Debian package
+      - name: Build and check native tarball, Debian package and RPM
         run: bash packaging/build-release.sh "${{ needs.verify.outputs.version }}" "${{ matrix.arch }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -84,14 +84,15 @@ jobs:
           pattern: native-*
           merge-multiple: true
           path: assets
-      - name: Require both formats for each architecture
+      - name: Require all three formats for each architecture
         working-directory: assets
         shell: bash
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          files=(kproxy_${VERSION}_linux_{amd64,arm64}.tar.gz kproxy_${VERSION}-1_{amd64,arm64}.deb)
-          test "$(find . -type f | wc -l)" -eq 4
+          files=(kproxy_${VERSION}_linux_{amd64,arm64}.tar.gz kproxy_${VERSION}-1_{amd64,arm64}.deb
+                 kproxy-${VERSION}-1.{x86_64,aarch64}.rpm)
+          test "$(find . -type f | wc -l)" -eq "${#files[@]}"
           sha256sum "${files[@]}" > SHA256SUMS
           sha256sum --strict --check SHA256SUMS
       - id: bundle
@@ -146,9 +147,10 @@ jobs:
           Linux amd64・arm64 向けです。README の手順で SHA256SUMS とビルド証明を検証してから、次のいずれかで導入してください。
 
           - Ubuntu では対象の deb を指定して `sudo apt install ./ファイル名.deb` を実行し、`/etc/kproxy/config.yaml` を編集します。初回は停止状態です。
+          - AlmaLinux・Rocky Linux・RHEL 9 / 10 では x86_64 または aarch64 の RPM を選び、`sudo dnf install ./ファイル名.rpm` を実行します。初回は無効・停止状態です。`/etc/kproxy/config.yaml` を確認してから起動してください。
           - tar.gz は空のディレクトリで展開し、`sudo install -m 0755 kproxy /usr/local/bin/kproxy` を実行します。設定例をコピーし、公開前に ACL と運営情報を確認してください。
           NOTES
           printf '\n[インストールと検証](%s/%s/blob/%s/README.md)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" >> "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "kproxy $GITHUB_REF_NAME" --draft=false --prerelease=false \
-            --generate-notes --notes-file "$RUNNER_TEMP/notes.md" SHA256SUMS kproxy_*.tar.gz kproxy_*.deb
+            --generate-notes --notes-file "$RUNNER_TEMP/notes.md" SHA256SUMS kproxy_*.tar.gz kproxy_*.deb kproxy-*.rpm
