@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-29
+
 ### Added
 
 - 利用前に案内ページで利用規約とプライバシーポリシーへの同意を求める設定を追加しました。接続元 IP ごとに同意の期限を管理し、同意と未同意による拒否をアクセスログに記録します。同意前に `http://` のサイトを開いたブラウザーは案内ページへ移動します。既定では無効です。
@@ -11,6 +13,10 @@
 - 自動 BAN の再発時に期間を上限まで4倍ずつ延ばせるようにしました。再発の判定に使う履歴は再起動後も引き継ぎます。従来の設定では期間は変わりません。
 - BAN や接続元の ACL で利用を制限した場合に、HTTP・HTTPS の待受で理由と解除予定、問い合わせ先を日本語・英語で案内します。
 - プロキシを使ったまま、CONNECT や SOCKS5 経由でプロキシ自身の案内ページを開けるようにしました。
+
+### Changed
+
+- 案内・エラーページのデザインを変更しました。
 
 ## [0.3.1] - 2026-12-24
 
@@ -66,7 +72,8 @@
 - クライアント側が先に終了したトンネルは、双方向にデータを中継していれば `OK`、片方向でも中継量が 0 バイトなら `CLIENT_CLOSED` と記録するようにしました。TLS の終了通知が届くタイミングで判定が変わる問題を修正しました。
 - SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
-[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.1.0...v0.2.0

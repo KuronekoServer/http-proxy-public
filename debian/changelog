@@ -1,3 +1,11 @@
+kproxy (0.4.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Add an optional consent page that clients must accept before use.
+  * Ban prohibited domains, repeated logins, concentrated traffic and scans.
+  * Explain blocks to clients and serve the information page through tunnels.
+
+ -- KuronekoServer <mirrors@krnk.org>  Tue, 29 Dec 2026 04:00:00 +0900
+
 kproxy (0.3.1-0ppa1) UNRELEASED; urgency=high
 
   * Bound access log growth and add a daily log limit per client.
