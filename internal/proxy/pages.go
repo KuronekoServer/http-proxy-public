@@ -163,6 +163,8 @@ type pageData struct {
 	When                             time.Time
 	Version                          string
 	ConsentURL, Challenge, Duration  string
+	ReturnToken                      string
+	ReturnURL, ReturnHost            string
 	Difficulty                       int
 	Until                            time.Time
 	Script                           template.JS
@@ -203,9 +205,11 @@ func blockReason(b guard.Ban) pageText {
 func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reason guard.Reason, msg pageText) {
 	s := x.server
 	cfg := s.cfg.Server
+	var query url.Values
 	lang := ""
 	if reason == guard.OK {
-		lang = r.URL.Query().Get("lang")
+		query = r.URL.Query()
+		lang = query.Get("lang")
 	}
 	if lang != "en" && lang != "ja" {
 		lang = preferredPageLanguage(r.Header.Values("Accept-Language"))
@@ -231,10 +235,19 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 	if reason == guard.OK {
 		if s.cfg.Consent.Enabled {
 			client := x.ci.client.Addr()
+			now := time.Now()
+			tokens := query["return"]
+			if r.Method == http.MethodPost {
+				tokens = r.PostForm["return"]
+			}
+			target := s.returnTarget(client, tokens, now)
+			if target != nil {
+				data.ReturnToken = tokens[0]
+			}
 			until, ok := s.guard.Consent(client)
 			if !ok || code == http.StatusBadRequest {
 				data.Client = client.String()
-				data.Challenge = s.challenge(client, time.Now())
+				data.Challenge = s.challenge(client, now)
 				data.Difficulty = s.cfg.Consent.Difficulty
 				data.Duration = durationText(s.cfg.Consent.Duration.Duration).In(data.English)
 				data.Message = msg.In(data.English)
@@ -243,6 +256,10 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 				w.Header().Set("Content-Security-Policy", consentCSP)
 			} else {
 				data.Until = until.In(s.loc)
+				if !until.IsZero() && r.URL.Path == "/" && target != nil {
+					// Chrome applies form-action to the POST's redirect chain.
+					data.ReturnURL, data.ReturnHost = target.String(), target.Host
+				}
 			}
 		}
 		data.Description = cfg.ServiceDescription
@@ -278,7 +295,12 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 			data.ConsentURL = scheme + "://" + cfg.VisibleHostname + "/"
 			title = pageText{"利用には同意が必要です", "Agreement required"}
 			if code == http.StatusFound {
-				w.Header().Set("Location", data.ConsentURL)
+				location := data.ConsentURL
+				data.ReturnToken = s.returnToken(x.ci.client.Addr(), r.URL.String(), time.Now())
+				if data.ReturnToken != "" {
+					location += "?return=" + data.ReturnToken
+				}
+				w.Header().Set("Location", location)
 			}
 		}
 		data.Status = fmt.Sprintf("%d %s", code, title.In(data.English))

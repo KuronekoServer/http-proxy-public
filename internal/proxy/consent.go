@@ -23,8 +23,11 @@ import (
 )
 
 const (
-	maxConsentBody = 1024
-	challengeSize  = 8 + 16 // Unix expiry and random nonce
+	challengeSize    = 8 + 16 // Unix expiry and random nonce
+	returnExpirySize = 8
+	maxReturnURL     = 2048
+	maxReturnToken   = (4*(returnExpirySize+maxReturnURL+sha256.Size) + 2) / 3 // unpadded base64url
+	maxConsentBody   = 1024 + 8 + maxReturnToken                               // extra space for &return=
 )
 
 func (s *Server) challengeMAC(client netip.Addr, data []byte) []byte {
@@ -55,6 +58,51 @@ func (s *Server) validProof(client netip.Addr, challenge, counter string, now ti
 	}
 	hash := sha256.Sum256([]byte(challenge + ":" + counter))
 	return bits.LeadingZeros32(binary.BigEndian.Uint32(hash[:])) >= s.cfg.Consent.Difficulty
+}
+
+func parseReturnURL(raw string) *url.URL {
+	if len(raw) > maxReturnURL {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Opaque != "" {
+		return nil
+	}
+	return u
+}
+
+func (s *Server) returnMAC(client netip.Addr, data []byte) []byte {
+	m := hmac.New(sha256.New, s.consentKey[:])
+	// Challenge inputs start with the client key, which cannot contain NUL.
+	m.Write([]byte("\x00return\x00"))
+	m.Write([]byte(s.guard.ClientKey(client).String()))
+	m.Write([]byte{0})
+	m.Write(data)
+	return m.Sum(nil)
+}
+
+func (s *Server) returnToken(client netip.Addr, raw string, now time.Time) string {
+	if parseReturnURL(raw) == nil {
+		return ""
+	}
+	b := make([]byte, returnExpirySize, returnExpirySize+len(raw)+sha256.Size)
+	binary.BigEndian.PutUint64(b, uint64(now.Add(time.Hour).Unix()))
+	b = append(b, raw...)
+	return base64.RawURLEncoding.EncodeToString(append(b, s.returnMAC(client, b)...))
+}
+
+func (s *Server) returnTarget(client netip.Addr, tokens []string, now time.Time) *url.URL {
+	if len(tokens) != 1 || len(tokens[0]) > maxReturnToken {
+		return nil
+	}
+	token := tokens[0]
+	b, err := base64.RawURLEncoding.Strict().DecodeString(token)
+	end := len(b) - sha256.Size
+	if err != nil || end <= returnExpirySize || len(token) != base64.RawURLEncoding.EncodedLen(len(b)) ||
+		!hmac.Equal(b[end:], s.returnMAC(client, b[:end])) || int64(binary.BigEndian.Uint64(b)) <= now.Unix() {
+		return nil
+	}
+	return parseReturnURL(string(b[returnExpirySize:end]))
 }
 
 // An absolute proxy request carries the site's scheme independently of
@@ -133,7 +181,11 @@ func (x *session) consent(w http.ResponseWriter, r *http.Request) {
 		x.record.DestHost, x.record.DestPort = s.cfg.Server.VisibleHostname, port
 		x.record.DestIP = ""
 		x.record.URL = scheme + "://" + s.cfg.Server.VisibleHostname + "/consent/" + s.cfg.Consent.TermsVersion
-		w.Header().Set("Location", "/")
+		location := "/"
+		if tokens := r.PostForm["return"]; s.returnTarget(client, tokens, time.Now()) != nil {
+			location += "?return=" + tokens[0]
+		}
+		w.Header().Set("Location", location)
 		w.WriteHeader(http.StatusSeeOther)
 		return
 	}
@@ -168,6 +220,10 @@ func (x *session) validConsentForm(w http.ResponseWriter, r *http.Request) bool 
 		return false
 	}
 	form, err := url.ParseQuery(string(data))
-	return err == nil && len(form["challenge"]) == 1 && len(form["counter"]) == 1 && form.Get("agree") == "yes" &&
+	if err != nil {
+		return false
+	}
+	r.PostForm = form
+	return len(form["challenge"]) == 1 && len(form["counter"]) == 1 && form.Get("agree") == "yes" &&
 		x.server.validProof(x.ci.client.Addr(), form.Get("challenge"), form.Get("counter"), time.Now())
 }

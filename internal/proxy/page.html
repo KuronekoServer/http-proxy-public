@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+{{if .ReturnURL}}<meta http-equiv="refresh" content="1; url={{.ReturnURL}}">{{end}}
 <title>{{if .Status}}{{.Status}} | {{end}}{{.Name}}</title>
 <style>{{.Style}}</style>
 </head>
@@ -19,7 +20,7 @@
 {{else}}
 {{if .ConsentURL}}
 <p>{{if .English}}To use this proxy, open the page below and agree to {{template "agreement-names" .}}.{{else}}このプロキシを利用するには、次のページを開き、{{template "agreement-names" .}}に同意してください。{{end}}</p>
-<p><a href="{{.ConsentURL}}">{{.ConsentURL}}</a></p>
+<p><a href="{{.ConsentURL}}{{if .ReturnToken}}?return={{.ReturnToken}}{{end}}">{{.ConsentURL}}</a></p>
 {{else}}
 <p>{{.Message}}</p>
 {{end}}
@@ -35,7 +36,11 @@
 <header>
 <h1>{{.Name}}</h1>
 <p>{{.Description}}</p>
-{{if not .Until.IsZero}}<p>{{if .English}}Consented until{{else}}同意の有効期限{{end}} <time datetime="{{.Until.Format `2006-01-02T15:04:05Z07:00`}}">{{.Until.Format `2006-01-02 15:04:05 MST (-0700)`}}</time></p>{{end}}
+{{if not .Until.IsZero}}
+<p>{{if .English}}Consented until{{else}}同意の有効期限{{end}} <time datetime="{{.Until.Format `2006-01-02T15:04:05Z07:00`}}">{{.Until.Format `2006-01-02 15:04:05 MST (-0700)`}}</time></p>
+{{if .ReturnURL}}<p>{{if .English}}You can use the proxy now. Returning to the site you were opening.{{else}}プロキシを利用できます。元のサイトへ戻ります。{{end}} <a href="{{.ReturnURL}}">{{.ReturnHost}}</a></p>
+{{else}}<p>{{if .English}}You can use the proxy now. Open the site you want again.{{else}}プロキシを利用できます。開きたいサイトをもう一度開いてください。{{end}}</p>{{end}}
+{{end}}
 </header>
 {{if .Challenge}}
 <section>
@@ -57,6 +62,7 @@
 <form method="post" action="/consent" data-difficulty="{{.Difficulty}}">
 <input type="hidden" name="challenge" value="{{.Challenge}}">
 <input type="hidden" name="counter">
+{{if .ReturnToken}}<input type="hidden" name="return" value="{{.ReturnToken}}">{{end}}
 <p>{{if .English}}You may use this proxy only if you agree to {{template "agreement" .}}.{{else}}このプロキシは、{{template "agreement" .}}に同意した方だけが利用できます。{{end}}</p>
 <label><input type="checkbox" name="agree" value="yes" required> <span>{{if .English}}I have read and agree to {{template "agreement-names" .}}.{{else}}{{template "agreement-names" .}}を読み、同意します{{end}}</span></label>
 <button type="submit">{{if .English}}Agree and start{{else}}同意して利用を開始{{end}}</button>
@@ -116,7 +122,7 @@
 {{if not .Status}}
 <footer>
 <p>{{.VisibleHostname}} · {{if .English}}Generated{{else}}生成日時{{end}} <time datetime="{{.When.Format `2006-01-02T15:04:05Z07:00`}}">{{.When.Format `2006-01-02 15:04:05 MST (-0700)`}}</time>{{if .Version}} · kproxy/{{.Version}}{{end}}</p>
-{{if .English}}<a href="?lang=ja" lang="ja" hreflang="ja">日本語</a>{{else}}<a href="?lang=en" lang="en" hreflang="en">English</a>{{end}}
+{{if .English}}<a href="?lang=ja{{if .ReturnToken}}&amp;return={{.ReturnToken}}{{end}}" lang="ja" hreflang="ja">日本語</a>{{else}}<a href="?lang=en{{if .ReturnToken}}&amp;return={{.ReturnToken}}{{end}}" lang="en" hreflang="en">English</a>{{end}}
 </footer>
 {{end}}
 </body>

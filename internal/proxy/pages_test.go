@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/KuronekoServer/http-proxy-public/internal/accesslog"
 	"github.com/KuronekoServer/http-proxy-public/internal/config"
@@ -273,10 +275,17 @@ func TestErrorPage(t *testing.T) {
 }
 
 func TestInformationPageHead(t *testing.T) {
-	s, _ := start(t, testConfig(t))
+	s, _ := start(t, consentConfig(t))
+	client := netip.MustParseAddr("127.0.0.1")
+	if !s.guard.AcceptConsent(client) {
+		t.Fatal("failed to grant consent")
+	}
+	const target = "http://other.example/"
+	query := "?return=" + s.returnToken(client, target, time.Now())
 	c := dial(t, s, "http")
 	b := bufio.NewReader(c)
-	_, err := fmt.Fprintf(c, "HEAD /?lang=en HTTP/1.1\r\nHost: %s\r\n\r\nGET / HTTP/1.1\r\nHost: %s\r\n\r\n", s.cfg.Server.VisibleHostname, s.cfg.Server.VisibleHostname)
+	host := s.cfg.Server.VisibleHostname
+	_, err := fmt.Fprintf(c, "HEAD /%s&lang=en HTTP/1.1\r\nHost: %s\r\n\r\nGET /%s HTTP/1.1\r\nHost: %s\r\n\r\n", query, host, query, host)
 	check(t, err)
 	r, err := http.ReadResponse(b, &http.Request{Method: http.MethodHead})
 	check(t, err)
@@ -288,4 +297,5 @@ func TestInformationPageHead(t *testing.T) {
 	get := readResponse(t, b, 200)
 	html := body(t, get)
 	assertPageCSP(t, r.Header, html)
+	assertPageText(t, html, []string{`<meta http-equiv="refresh" content="1; url=` + target + `">`}, nil)
 }

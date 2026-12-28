@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -87,6 +88,26 @@ func TestConsentChallenge(t *testing.T) {
 	cfg.Consent.TermsVersion = "v2"
 	if s.validProof(a, token, "0", now) {
 		t.Fatal("changed version")
+	}
+}
+
+func TestConsentReturnToken(t *testing.T) {
+	s, err := newServer(consentConfig(t), nil)
+	check(t, err)
+	a, b := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")
+	now := time.Unix(100, 0)
+	const target = "http://site.test" // Same length as the challenge nonce.
+	token := s.returnToken(a, target, now)
+	if got := s.returnTarget(b, []string{token}, now.Add(time.Hour-time.Second)); got == nil || got.String() != target {
+		t.Fatal("return token must work for the client prefix until expiry")
+	}
+	if s.returnTarget(a, []string{token}, now.Add(time.Hour)) != nil || s.validProof(a, token, "0", now) {
+		t.Fatal("accepted an expired token or a return token as a challenge")
+	}
+	for _, raw := range []string{target + strings.Repeat("a", maxReturnURL), "javascript:alert(1)", "https://user@site.test/", "https:site.test", "//site.test/", "http://:80/"} {
+		if s.returnToken(a, raw, now) != "" {
+			t.Errorf("signed invalid destination %q", raw)
+		}
 	}
 }
 
@@ -486,12 +507,15 @@ func TestConsentRedirect(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, target, headers string
 		want                          int
+		returnToken                   bool
 	}{
-		{"browser", "GET", "http://other.example/a?b=c", html, 302},
-		{"program", "GET", "http://other.example/", "Accept: */*\r\n", 403},
-		{"no accept", "GET", "http://other.example/", "", 403},
-		{"form", "POST", "http://other.example/", html + "Content-Length: 0\r\n", 403},
-		{"tunnel", "CONNECT", "other.example:443", html, 403},
+		{"browser", "GET", "http://other.example/a?b=c", html, 302, true},
+		{"absolute https", "GET", "https://other.example/", html, 302, true},
+		{"too long", "GET", "http://other.example/" + strings.Repeat("a", maxReturnURL), html, 302, false},
+		{"program", "GET", "http://other.example/", "Accept: */*\r\n", 403, false},
+		{"no accept", "GET", "http://other.example/", "", 403, false},
+		{"form", "POST", "http://other.example/", html + "Content-Length: 0\r\n", 403, false},
+		{"tunnel", "CONNECT", "other.example:443", html, 403, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := dial(t, s, "http")
@@ -503,14 +527,188 @@ func TestConsentRedirect(t *testing.T) {
 			if tc.want == 302 {
 				location = "http://proxy.example.com/"
 			}
+			if tc.returnToken {
+				u, err := r.Location()
+				check(t, err)
+				tokens := u.Query()["return"]
+				target := s.returnTarget(netip.MustParseAddr("127.0.0.1"), tokens, time.Now())
+				if target == nil || target.String() != tc.target {
+					t.Fatal("redirect did not carry the original URL")
+				}
+				location += "?return=" + tokens[0]
+			}
 			if r.Header.Get("Location") != location || r.Header.Get("Cache-Control") != "no-store" || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_CONSENT") {
 				t.Fatal(r.Header)
 			}
+			body(t, r)
 		})
 	}
-	if s.stats.Snapshot().Denied["DENIED_CONSENT"] != 5 {
+	if s.stats.Snapshot().Denied["DENIED_CONSENT"] != 7 {
 		t.Fatal(s.stats.Snapshot())
 	}
+}
+
+func TestConsentReturnFlow(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, r.RequestURI)
+	}))
+	defer up.Close()
+	cfg := consentConfig(t, int(addr(up.Listener.Addr()).Port()))
+	cfg.Log.StripQuery = true
+	s, stop := start(t, cfg)
+	proxyURL := &url.URL{Scheme: "http", Host: s.endpoints["http"][0]}
+	tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	origin := "http://" + cfg.Server.VisibleHostname
+	do := func(method, target, data string, status int) (*http.Response, string) {
+		t.Helper()
+		r, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(data))
+		check(t, err)
+		r.Header.Set("Accept", "text/html")
+		r.Header.Set("Accept-Language", "en")
+		if method == http.MethodPost {
+			r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			r.Header.Set("Origin", origin)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+		}
+		res, err := client.Do(r)
+		check(t, err)
+		html := body(t, res)
+		if res.StatusCode != status {
+			t.Fatalf("%s returned %s, want %d", method, res.Status, status)
+		}
+		return res, html
+	}
+	prefix := up.URL + "/a%2Fb?from=private%2Bquery&value="
+	target := prefix + strings.Repeat("a", maxReturnURL-len(prefix))
+	escaped := strings.ReplaceAll(target, "&", "&amp;")
+	res, _ := do(http.MethodGet, target, "", 302)
+	location, err := res.Location()
+	check(t, err)
+	token := location.Query().Get("return")
+	if location.Host != cfg.Server.VisibleHostname || location.Scheme != "http" || location.Path != "/" || len(token) != maxReturnToken {
+		t.Fatal("missing consent redirect with maximum-size token")
+	}
+	res, html := do(http.MethodGet, location.String(), "", 200)
+	hidden := `name="return" value="` + token + `"`
+	assertPageText(t, html, []string{hidden, `href="?lang=ja&amp;return=` + token + `"`}, []string{`http-equiv="refresh"`, escaped})
+	if res.Header.Get("Content-Security-Policy") != consentCSP {
+		t.Fatal(res.Header)
+	}
+	_, html = do(http.MethodGet, origin+"/?lang=ja&return="+token, "", 200)
+	assertPageText(t, html, []string{hidden, `href="?lang=en&amp;return=` + token + `"`}, nil)
+	form := url.Values{"agree": {"yes"}, "challenge": {pageChallenge(t, html)}, "counter": {"0"}, "return": {token}}
+	res, _ = do(http.MethodPost, origin+"/consent", form.Encode(), 303)
+	if res.Header.Get("Location") != "/?return="+token {
+		t.Fatal("expected a same-origin redirect retaining the return token")
+	}
+	location, err = res.Location()
+	check(t, err)
+	res, html = do(http.MethodGet, location.String(), "", 200)
+	if res.Header.Get("Location") != "" {
+		t.Fatal(res.Header)
+	}
+	assertPageCSP(t, res.Header, html)
+	refresh := `<meta http-equiv="refresh" content="1; url=` + escaped + `">`
+	link := `<a href="` + escaped + `">` + strings.TrimPrefix(up.URL, "http://") + `</a>`
+	assertPageText(t, html, []string{refresh, link, "Consented until", "You can use the proxy now. Returning to the site you were opening.", `href="?lang=ja&amp;return=` + token + `"`}, []string{"<form", "<script"})
+	res, html = do(http.MethodGet, origin+"/?lang=ja&return="+token, "", 200)
+	assertPageHeaders(t, res.Header, "ja")
+	assertPageText(t, html, []string{refresh, link, "同意の有効期限", "プロキシを利用できます。元のサイトへ戻ります。", `href="?lang=en&amp;return=` + token + `"`}, nil)
+	res, html = do(http.MethodHead, location.String(), "", 200)
+	if html != "" || res.Header.Get("Location") != "" || res.Header.Get("Content-Security-Policy") != pageCSP {
+		t.Fatal("unexpected HEAD response")
+	}
+	_, html = do(http.MethodGet, target, "", 200)
+	if html != strings.TrimPrefix(target, up.URL) {
+		t.Fatal("the original request target did not reach the upstream")
+	}
+
+	stop()
+	var accepted int
+	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, raw []byte) bool {
+		if strings.Contains(string(raw), token) || strings.Contains(string(raw), "private%2Bquery") || strings.Contains(r.URL, "?") {
+			t.Error("access log retained a query or return token")
+		}
+		if r.Result == string(guard.ConsentAccepted) {
+			accepted++
+			if r.URL != origin+"/consent/"+cfg.Consent.TermsVersion || r.Method != http.MethodPost || r.Status != 303 || r.DestHost != cfg.Server.VisibleHostname || r.DestPort != 80 || r.DestIP != "" {
+				t.Errorf("consent record: %+v", r)
+			}
+		}
+		return true
+	}))
+	if accepted != 1 {
+		t.Fatalf("got %d consent records, want 1", accepted)
+	}
+}
+
+func TestConsentRejectsInvalidReturns(t *testing.T) {
+	cfg := consentConfig(t)
+	s, err := newServer(cfg, nil)
+	check(t, err)
+	client := netip.MustParseAddr("127.0.0.1")
+	x := &session{server: s, ci: &connection{client: netip.AddrPortFrom(client, 12345)}, record: new(accesslog.Record)}
+	now := time.Now()
+	const target = "http://site.test"
+	valid := s.returnToken(client, target, now)
+	tampered, err := base64.RawURLEncoding.DecodeString(valid)
+	check(t, err)
+	tampered[len(tampered)-1] ^= 1
+	// A valid MAC still requires an allowed URL scheme.
+	unsafe := binary.BigEndian.AppendUint64(nil, uint64(now.Add(time.Hour).Unix()))
+	unsafe = append(unsafe, "javascript:alert(1)"...)
+	unsafe = append(unsafe, s.returnMAC(client, unsafe)...)
+	cases := []struct {
+		name  string
+		value []string
+	}{
+		{"missing", nil},
+		{"expired", []string{s.returnToken(client, target, now.Add(-time.Hour))}},
+		{"tampered", []string{base64.RawURLEncoding.EncodeToString(tampered)}},
+		{"other client", []string{s.returnToken(netip.MustParseAddr("127.0.0.2"), target, now)}},
+		{"challenge", []string{s.challenge(client, now)}},
+		{"too long", []string{strings.Repeat("a", maxReturnToken+1)}},
+		{"unsigned URL", []string{target}},
+		{"javascript URL", []string{"javascript:alert(1)"}},
+		{"signed javascript URL", []string{base64.RawURLEncoding.EncodeToString(unsafe)}},
+		{"duplicate", []string{valid, valid}},
+	}
+	request := func(method, target string, form url.Values) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "http://"+cfg.Server.VisibleHostname+target, strings.NewReader(form.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		x.info(w, r)
+		return w
+	}
+	noReturn := []string{`name="return"`, `&amp;return=`, `http-equiv="refresh"`, target, "javascript:"}
+	for _, tc := range cases {
+		t.Run("before consent/"+tc.name, func(t *testing.T) {
+			query := url.Values{"return": tc.value, "lang": {"en"}}
+			w := request(http.MethodGet, "/?"+query.Encode(), nil)
+			assertPageText(t, w.Body.String(), []string{"Agree and start"}, noReturn)
+		})
+	}
+	for _, tc := range cases {
+		t.Run("after consent/"+tc.name, func(t *testing.T) {
+			form := url.Values{"return": tc.value, "challenge": {s.challenge(client, now)}, "counter": {"0"}, "agree": {"yes"}}
+			w := request(http.MethodPost, "/consent", form)
+			if w.Code != 303 || w.Header().Get("Location") != "/" {
+				t.Fatalf("invalid return changed the consent result: %d %v", w.Code, w.Header())
+			}
+			query := url.Values{"return": tc.value, "lang": {"en"}}
+			w = request(http.MethodGet, "/?"+query.Encode(), nil)
+			if w.Code != 200 || w.Header().Get("Location") != "" {
+				t.Fatalf("invalid return changed the information response: %d %v", w.Code, w.Header())
+			}
+			assertPageText(t, w.Body.String(), []string{"Consented until", "You can use the proxy now. Open the site you want again.", `href="?lang=ja"`}, noReturn)
+		})
+	}
+	html := request(http.MethodGet, "/?lang=ja", nil).Body.String()
+	assertPageText(t, html, []string{"同意の有効期限", "プロキシを利用できます。開きたいサイトをもう一度開いてください。"}, noReturn)
 }
 
 func TestConsentLoggedItems(t *testing.T) {
@@ -563,7 +761,8 @@ func TestConsentPost(t *testing.T) {
 				case "type":
 					typ = "text/plain"
 				case "oversize":
-					payload += "&extra=" + strings.Repeat("a", maxConsentBody)
+					payload += "&extra="
+					payload += strings.Repeat("a", maxConsentBody+1-len(payload))
 				case "bad token":
 					payload = "challenge=invalid&counter=0&agree=yes"
 				case "no agreement":
