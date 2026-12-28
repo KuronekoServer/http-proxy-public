@@ -2,6 +2,8 @@
 # The release build supplies the stripped, static Go binary.
 %global debug_package %{nil}
 %global _build_id_links none
+# Keep it byte for byte: do not let the RPM macros strip it again.
+%global __strip /bin/true
 
 Name:           kproxy
 Version:        %{kproxy_version}
