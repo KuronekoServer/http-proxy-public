@@ -17,7 +17,7 @@ GitHub の .deb は系列を分けず、最初の Debian リビジョンを `0.6
 
 ## RPM
 
-AlmaLinux・Rocky Linux・RHEL 9 / 10 向けに `kproxy-0.6.0-1.x86_64.rpm` と `kproxy-0.6.0-1.aarch64.rpm` を作ります。系列ごとの接尾辞は付けません。EL8 はサポート対象外です。
+AlmaLinux・Rocky Linux・RHEL 9 / 10 向けに `kproxy-0.6.0-1.x86_64.rpm` と `kproxy-0.6.0-1.aarch64.rpm` を作ります。系列ごとの接尾辞は付けません。RHEL 系のバージョン 8 はサポート対象外です。
 
 Ubuntu 24.04 に Docker、binutils、Go の最新安定版を用意し、対象コミットで `bash packaging/build-release.sh 0.6.0 "$(dpkg --print-architecture)" --rpm-only` を実行します。`HEAD` から tar.gz と同じ静的バイナリ（`CGO_ENABLED=0`）を作り、AlmaLinux 9 コンテナ内で [spec](../packaging/rpm/kproxy.spec) を使って `rpmbuild -bb` を実行します。展開したバイナリの版と内容を照合し、RPM を `dist/release/` に出力します。.deb と設定の[パス置換](../packaging/config.sed)、ユニット、マニュアルを共有します。
 
@@ -33,11 +33,11 @@ sudo rm -rf -- /var/log/kproxy /var/lib/kproxy /etc/kproxy
 
 ## DNF リポジトリ
 
-[Publish DNF repository](../.github/workflows/rpm-repository.yml) はタグからの GitHub Release 成功後に、最新版の RPM を GitHub Pages に公開します。対象は EL 9 / 10 の x86_64 と aarch64 です。導入は [README](../README.md#dnf-でインストールrhel-系) を参照してください。
+[Publish DNF repository](../.github/workflows/rpm-repository.yml) はタグからの GitHub Release 成功後に、最新版の RPM を GitHub Pages に公開します。対象は RHEL 系のバージョン 9 / 10（x86_64・aarch64）です。導入は [README](../README.md#dnf-でインストールrhel-系) を参照してください。
 
 1. GitHub の最新安定版から両アーキテクチャの RPM と `SHA256SUMS` を取得し、タグ・コミット・リリースワークフローのビルド証明とチェックサムを検証します。
 2. [署名処理](../packaging/rpm/sign-repository.sh) は既存の `PPA_GPG_PRIVATE_KEY` と `PPA_GPG_PASSPHRASE` を使います。Launchpad にソースを送るときの署名鍵です。Ubuntu の APT 用リポジトリ鍵は Launchpad が管理します。RPM と `repodata/repomd.xml` の両方に署名します。署名によって RPM の SHA-256 は GitHub Release の原本と変わります。
-3. EL 9 / 10 で DNF による署名検証とインストールを行い、成功したら Pages に公開します。公開後は AlmaLinux 9 / 10 の両アーキテクチャで公開 URL から再検証します。
+3. AlmaLinux 9 / 10 で DNF による署名検証とインストールを行い、成功したら Pages に公開します。公開後は AlmaLinux 9 / 10 の両アーキテクチャで公開 URL から再検証します。
 4. 同じ最新版を再公開する場合は GitHub Actions の **Publish DNF repository → Run workflow** で `master` を選びます。配布先は [kproxy.repo](https://kuronekoserver.github.io/kproxy/kproxy.repo) です。旧版は GitHub Releases から取得できます。
 
 ### 署名鍵の管理

@@ -12,7 +12,7 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/kproxy/releases) で Linux amd64・arm64 向けの tar.gz、Ubuntu 向けの .deb、RHEL 系向けの RPM から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/kproxy/releases) で Linux amd64・arm64 向けの `tar.gz`、Debian 系の `.deb`、RHEL 系の `.rpm` から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
@@ -59,7 +59,7 @@ cp config.example.yaml config.yaml
 
 [署名付き DNF リポジトリ](#dnf-でインストールrhel-系) を使うと、次回以降は `dnf upgrade` で更新できます。以下は GitHub Releases から単体の RPM を取得した場合の手順です。
 
-x86_64 と aarch64 に対応し、9 と 10 で同じ RPM を使います。EL8 は対象外です。上の手順で `format=rpm` を選び、RPM と `SHA256SUMS` のビルド証明とチェックサムを確認してから実行します。
+x86_64 と aarch64 に対応し、9 と 10 で同じ RPM を使います。RHEL 系のバージョン 8 は対象外です。上の手順で `format=rpm` を選び、RPM と `SHA256SUMS` のビルド証明とチェックサムを確認してから実行します。
 
 ```bash
 sudo dnf install "./$asset"
