@@ -51,6 +51,8 @@ ip -br address
 
 ## 3. GitHub Release からインストール
 
+AlmaLinux・Rocky Linux・RHEL 9 / 10 では [署名付き DNF リポジトリの導入手順](../README.md#dnf-でインストールrhel-系) を利用できます。
+
 以下の手順で [GitHub Releases](https://github.com/KuronekoServer/kproxy/releases) から `v0.6.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
 
 `gh attestation verify` を備えた最新版の GitHub CLI を導入し、一般ユーザーで GitHub に認証します。ディストリビューションの `gh` が古い場合は公式 Linux インストール手順を使います。SHA-256 でダウンロード内容を照合し、ビルド証明で配布元リポジトリ、ワークフロー、タグを照合します。両方の検証に成功してからインストールします。[GitHub CLI の Linux インストール](https://github.com/cli/cli/blob/trunk/docs/install_linux.md#debian) · [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)

@@ -57,6 +57,8 @@ cp config.example.yaml config.yaml
 
 ### RPM（AlmaLinux・Rocky Linux・RHEL 9 / 10）
 
+[署名付き DNF リポジトリ](#dnf-でインストールrhel-系) を使うと、次回以降は `dnf upgrade` で更新できます。以下は GitHub Releases から単体の RPM を取得した場合の手順です。
+
 x86_64 と aarch64 に対応し、9 と 10 で同じ RPM を使います。EL8 は対象外です。上の手順で `format=rpm` を選び、RPM と `SHA256SUMS` のビルド証明とチェックサムを確認してから実行します。
 
 ```bash
@@ -76,6 +78,26 @@ sudoedit /etc/kproxy/config.yaml
 ```
 
 初回インストール時はサービスが無効で停止しています。設定と起動方法は次の PPA 版と共通です。GitHub の .deb は新しい Release を検証して手動で更新します。両パッケージの版番号の違いは [配布手順](docs/PACKAGING.md) を参照してください。
+
+## DNF でインストール（RHEL 系）
+
+AlmaLinux・Rocky Linux・RHEL の 9 / 10（x86_64・aarch64）に対応しています。リポジトリを一度登録すると、通常の DNF 更新で kproxy の新版を受け取れます。
+
+```sh
+curl -fsSL https://kuronekoserver.github.io/kproxy/kproxy.repo -o kproxy.repo
+cat kproxy.repo
+sudo install -m 0644 kproxy.repo /etc/yum.repos.d/kproxy.repo
+sudo dnf --refresh install kproxy
+kproxy version
+```
+
+初回はパッケージ用とメタデータ用で鍵の確認が別々に出る場合があります。表示された指紋が次の値と一致することを確認してから承認してください。
+
+```text
+761C 8866 4AD2 E617 0C2D 8F17 5920 2A1F ABDC 3D51
+```
+
+初回インストール後は停止状態です。`sudoedit /etc/kproxy/config.yaml` で待受、利用元、転送先と運営情報を確認し、`sudo systemctl enable --now kproxy` で起動します。既に RPM をインストールしている場合は、同じリポジトリを登録して `sudo dnf --refresh upgrade kproxy` を実行します。同一バージョンの再インストールは不要です。更新で稼働中のサービスが再起動するため、実施時刻を調整してください。
 
 ## aptでインストール (Ubuntu PPA)
 

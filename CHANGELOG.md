@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- AlmaLinux・Rocky Linux・RHEL 9 / 10 向けの [署名付き DNF リポジトリ](https://kuronekoserver.github.io/kproxy/kproxy.repo) を開設しました。v0.6.0 から x86_64・aarch64 の RPM を提供します。
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
