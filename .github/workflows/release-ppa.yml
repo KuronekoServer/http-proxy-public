@@ -3,6 +3,20 @@ name: Release Ubuntu PPA
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing signed release tag (vX.Y.Z)'
+        type: string
+        required: true
+      series:
+        description: 'Only missing series, separated by spaces'
+        type: string
+        required: true
+      orig_sha256:
+        description: 'SHA-256 of the orig.tar.gz already accepted by Launchpad'
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -12,7 +26,25 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       ready: ${{ steps.check.outputs.ready }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
+      - id: source
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SERIES: ${{ inputs.series }}
+          ORIG: ${{ inputs.orig_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == refs/heads/master ]]
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $ORIG =~ ^[a-f0-9]{64}$ ]]
+          [[ $SERIES =~ ^[a-z]+(\ [a-z]+)*$ ]]
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha')
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$ref")
+          commit=$(jq -er --arg tag "$TAG" 'select(.tag == $tag and .verification.verified and .object.type == "commit") | .object.sha' <<< "$tag")
+          [[ $commit =~ ^[a-f0-9]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - id: check
         env:
           HAS_KEY: ${{ secrets.PPA_GPG_PRIVATE_KEY != '' }}
@@ -33,21 +65,34 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.configuration.outputs.commit || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache: false
-      - name: Build all source packages before importing the key
+      - name: Build source packages before importing the key
         env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          SERIES: ${{ inputs.series }}
+          ORIG: ${{ inputs.orig_sha256 }}
           LAUNCHPAD_PPA: ${{ vars.LAUNCHPAD_PPA }}
         run: |
           set -euo pipefail
           [[ $LAUNCHPAD_PPA =~ ^ppa:[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$ ]]
           sudo apt-get update
           sudo apt-get install -y debhelper devscripts dput gnupg
-          bash packaging/ppa/build-source.sh "${GITHUB_REF_NAME#v}" --ref "$GITHUB_SHA"
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            read -ra suites <<< "$SERIES"
+            for suite in "${suites[@]}"; do
+              case "$suite" in jammy|noble|resolute|stonking) ;; *) exit 1 ;; esac
+            done
+            bash packaging/ppa/build-source.sh "${TAG#v}" "${suites[@]}" --ref HEAD
+            echo "$ORIG  dist/ppa/kproxy_${TAG#v}.orig.tar.gz" | sha256sum --check --strict
+          else
+            bash packaging/ppa/build-source.sh "${TAG#v}" --ref "$GITHUB_SHA"
+          fi
       - name: Sign sources and upload to Launchpad
         working-directory: dist/ppa
         env:

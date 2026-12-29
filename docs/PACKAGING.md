@@ -88,6 +88,12 @@ git push origin refs/tags/v0.6.0
 
 タグの署名には通常の Git 署名設定を使います。Noble 向けの最初のソース版は `0.6.0-0ppa1~noble1`、インストール後の表示は `kproxy 0.6.0` です。公開後は新しい Ubuntu 環境で [README の apt 手順](../README.md) を試し、`apt-cache policy kproxy` と `kproxy version` を照合してください。
 
+### PPA への送信が途中で止まった場合
+
+Launchpad で対象版のソースを確認し、受理待ち（Pending）と公開済み（Published）の系列を除きます。送信済みか不明な場合は受理結果を待ってください。受理済み系列の `.dsc` にある `Checksums-Sha256` から `.orig.tar.gz` の SHA-256 を取得します。
+
+GitHub Actions の **Release Ubuntu PPA → Run workflow** で `master` を選び、署名済みタグ、未送信の系列名（複数なら空白区切り）、上記 SHA-256 を指定します。タグの署名を GitHub が検証済みで、再生成したソースのハッシュが一致した場合だけ署名・送信します。タグの付け直しは不要です。送信後は各系列の受理とバイナリの公開を確認します。
+
 ## Ubuntu でのローカル検証
 
 systemd が動く使い捨ての Ubuntu で、対象コミットを新規チェックアウトして実行します。スクリプトが読むのは Git の `HEAD`（または `--ref` で指定したタグ・コミット）です。未コミットの変更は含みません。
