@@ -10,7 +10,7 @@ Version:        %{kproxy_version}
 Release:        1
 Summary:        Forward proxy for HTTP, HTTP/2, HTTP/3 and SOCKS5
 License:        Apache-2.0
-URL:            https://github.com/KuronekoServer/http-proxy-public
+URL:            https://github.com/KuronekoServer/kproxy
 Packager:       KuronekoServer <mirrors@krnk.org>
 Vendor:         KuronekoServer <mirrors@krnk.org>
 Source0:        kproxy.tar

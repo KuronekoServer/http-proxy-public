@@ -8,11 +8,11 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 - 送受両側の IP とポートを記録する日次ログ、SHA-256 ハッシュチェーン、CSV・テキスト・元の JSONL 出力
 - Go バイナリに埋め込まれた管理画面。フロントエンドのビルドや外部 CDN は不要です。
 
-[使い方と設定例（Wiki）](https://github.com/KuronekoServer/http-proxy-public/wiki) · [変更履歴](CHANGELOG.md)
+[使い方と設定例（Wiki）](https://github.com/KuronekoServer/kproxy/wiki) · [変更履歴](CHANGELOG.md)
 
 ## GitHub Releases からインストール
 
-[Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で Linux amd64・arm64 向けの tar.gz、Ubuntu 向けの .deb、RHEL 系向けの RPM から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
+[Releases](https://github.com/KuronekoServer/kproxy/releases) で Linux amd64・arm64 向けの tar.gz、Ubuntu 向けの .deb、RHEL 系向けの RPM から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
 
 ### ダウンロードと検証
 
@@ -20,7 +20,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 
 ```bash
 set -euo pipefail
-repo=KuronekoServer/http-proxy-public
+repo=KuronekoServer/kproxy
 ver=0.6.0
 format=tar
 case "$(uname -m)" in

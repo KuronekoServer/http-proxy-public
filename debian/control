@@ -7,9 +7,9 @@ Build-Depends: debhelper-compat (= 13),
                tzdata
 Standards-Version: 4.7.4
 Rules-Requires-Root: no
-Homepage: https://github.com/KuronekoServer/http-proxy-public
-Vcs-Git: https://github.com/KuronekoServer/http-proxy-public.git
-Vcs-Browser: https://github.com/KuronekoServer/http-proxy-public
+Homepage: https://github.com/KuronekoServer/kproxy
+Vcs-Git: https://github.com/KuronekoServer/kproxy.git
+Vcs-Browser: https://github.com/KuronekoServer/kproxy
 
 Package: kproxy
 Architecture: any

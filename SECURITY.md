@@ -1,6 +1,6 @@
 # セキュリティ上の問題の報告
 
-脆弱性は GitHub の [非公開報告フォーム](https://github.com/KuronekoServer/http-proxy-public/security/advisories/new) からメンテナーに知らせてください。フォームが利用できない場合は、公開 Issue で非公開の連絡方法だけを問い合わせてください。
+脆弱性は GitHub の [非公開報告フォーム](https://github.com/KuronekoServer/kproxy/security/advisories/new) からメンテナーに知らせてください。フォームが利用できない場合は、公開 Issue で非公開の連絡方法だけを問い合わせてください。
 
 使用バージョン、OS、関連する設定、影響の範囲、再現条件を記載してください。添付資料には匿名化したデータを使い、資格情報や利用者のアクセスログは除いてください。公開の時期は修正と利用者への案内に合わせてメンテナーと調整してください。
 
