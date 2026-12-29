@@ -1,0 +1,114 @@
+name: Publish DNF repository
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['GitHub Release']
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: kproxy-dnf
+  cancel-in-progress: false
+
+jobs:
+  repository:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        startsWith(github.event.workflow_run.head_branch, 'v')))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the latest stable release and both RPMs
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version=${tag#v}
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          [[ $sha =~ ^[0-9a-f]{40}$ ]]
+          mkdir packages
+          cd packages
+          for file in SHA256SUMS kproxy-"$version"-1.{x86_64,aarch64}.rpm; do
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" -p "$file"
+            gh attestation verify "$file" -R "$GITHUB_REPOSITORY" \
+              --source-ref "refs/tags/$tag" --source-digest "$sha" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          done
+          sha256sum --check --strict --ignore-missing SHA256SUMS
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm createrepo-c gnupg
+      - name: Sign package copies and repository metadata
+        env:
+          PPA_GPG_PRIVATE_KEY: ${{ secrets.PPA_GPG_PRIVATE_KEY }}
+          PPA_GPG_PASSPHRASE: ${{ secrets.PPA_GPG_PASSPHRASE }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: bash packaging/rpm/sign-repository.sh
+      - name: Check DNF on EL 9 and 10 before publishing
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          for el in 9 10; do
+            docker run --rm -i -v "$PWD/site:/site:ro" -e VERSION "almalinux:$el" \
+              bash -s < packaging/rpm/test-repository.sh
+          done
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
+        with:
+          path: site
+
+  deploy:
+    needs: repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+  verify:
+    needs: [repository, deploy]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        el: [9, 10]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install from the public repository and check the version
+        env:
+          VERSION: ${{ needs.repository.outputs.version }}
+          EL: ${{ matrix.el }}
+        run: |
+          for attempt in 1 2 3; do
+            if docker run --rm -i -e VERSION "almalinux:$EL" bash -s -- live < packaging/rpm/test-repository.sh; then
+              exit 0
+            fi
+            if ((attempt < 3)); then sleep 30; fi
+          done
+          exit 1

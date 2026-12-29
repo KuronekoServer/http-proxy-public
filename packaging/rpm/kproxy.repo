@@ -1,0 +1,9 @@
+[kproxy]
+name=KuronekoServer kproxy for Enterprise Linux - $basearch
+baseurl=https://kuronekoserver.github.io/kproxy/rpm/$basearch/
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://kuronekoserver.github.io/kproxy/RPM-GPG-KEY-kproxy
+metadata_expire=1h
+includepkgs=kproxy
