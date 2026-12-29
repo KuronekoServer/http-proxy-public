@@ -6,8 +6,11 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v4"
 )
 
 func TestExample(t *testing.T) {
@@ -18,6 +21,57 @@ func TestExample(t *testing.T) {
 	if c.Limits.PerIPLogPerDay != 128<<20 || Default().Limits.PerIPLogPerDay != 128<<20 ||
 		c.Limits.PerDestBandwidth != 8<<20 || c.Server.ForwardedFor != "on" || !c.ACL.DenyPrivateDestinations {
 		t.Fatal(c)
+	}
+}
+
+func TestPortLists(t *testing.T) {
+	example, err := Load("../../config.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Default()
+	if !slices.Equal(example.ACL.AllowedPorts, d.ACL.AllowedPorts) ||
+		!slices.Equal(example.ACL.ConnectPorts, d.ACL.ConnectPorts) ||
+		!slices.Equal(example.SOCKS5.AllowedPorts, d.SOCKS5.AllowedPorts) {
+		t.Fatal("example port lists differ from defaults")
+	}
+
+	path := filepath.Join(t.TempDir(), "ports.yaml")
+	data := []byte(`acl:
+  allowed_ports: [80, 443, "8000-8099", 65000-65535]
+  connect_ports: []
+socks5:
+  allowed_ports: [1-24, "26-65535"]
+`)
+	for range 2 {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []PortRange{{80, 80}, {443, 443}, {8000, 8099}, {65000, 65535}}
+		if !slices.Equal(c.ACL.AllowedPorts, want) || len(c.ACL.ConnectPorts) != 0 ||
+			!slices.Equal(c.SOCKS5.AllowedPorts, d.ACL.AllowedPorts) {
+			t.Fatalf("unexpected port lists: %+v %+v", c.ACL, c.SOCKS5)
+		}
+		data, err = yaml.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestInvalidPorts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ports.yaml")
+	for _, value := range []string{"0", "-1", "65536", "0-1", "1-65536", "100-90", "1-", "1-2-3", "x-2", "1.5", "''", "{first: 1, last: 2}"} {
+		if err := os.WriteFile(path, []byte("acl: {connect_ports: [443, "+value+"]}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Errorf("accepted %s", value)
+		}
 	}
 }
 

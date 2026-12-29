@@ -8,10 +8,12 @@ package guard
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"hash/maphash"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -121,9 +123,9 @@ type Guard struct {
 	domains      map[string]struct{}
 	traps        map[string]struct{}
 	scanSeed     maphash.Seed
-	httpPorts    map[int]bool
-	connectPorts map[int]bool
-	socksPorts   map[int]bool
+	httpPorts    portList
+	connectPorts portList
+	socksPorts   portList
 
 	bans  *banList
 	OnBan ViolationHook
@@ -210,12 +212,40 @@ func prefixSetOf(ss []string) (*PrefixSet, error) {
 	return NewPrefixSet(ps), nil
 }
 
-func portSet(ports []int) map[int]bool {
-	m := make(map[int]bool, len(ports))
-	for _, p := range ports {
-		m[p] = true
+// portList holds sorted, disjoint intervals. Never expand ranges into individual ports.
+type portList []config.PortRange
+
+func portSet(ports []config.PortRange) portList {
+	ranges := slices.Clone(ports)
+	slices.SortFunc(ranges, func(a, b config.PortRange) int { return cmp.Compare(a.First, b.First) })
+	merged := ranges[:0]
+	for _, r := range ranges {
+		n := len(merged)
+		if n > 0 && r.First <= merged[n-1].Last+1 {
+			merged[n-1].Last = max(merged[n-1].Last, r.Last)
+		} else {
+			merged = append(merged, r)
+		}
 	}
-	return m
+	return merged
+}
+
+func (ports portList) contains(port int) bool {
+	// Stop at the first matching interval. With the default ACL, ports
+	// 26..65535 match on the first probe.
+	for lo, hi := 0, len(ports); lo < hi; {
+		mid := lo + (hi-lo)/2
+		r := ports[mid]
+		switch {
+		case port < r.First:
+			hi = mid
+		case port > r.Last:
+			lo = mid + 1
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func addDomain(domains map[string]struct{}, d string) {
@@ -418,18 +448,18 @@ func (g *Guard) Bandwidth(a netip.Addr) *Bandwidth {
 
 // CheckPort applies the port allow-lists (Squid: Safe_ports / SSL_ports).
 func (g *Guard) CheckPort(port int, k Kind) Reason {
-	var m map[int]bool
+	var ports portList
 	switch k {
 	case KindLocal:
 		return OK
 	case KindHTTP:
-		m = g.httpPorts
+		ports = g.httpPorts
 	case KindConnect:
-		m = g.connectPorts
+		ports = g.connectPorts
 	default:
-		m = g.socksPorts
+		ports = g.socksPorts
 	}
-	if m[port] {
+	if ports.contains(port) {
 		return OK
 	}
 	return PortDenied

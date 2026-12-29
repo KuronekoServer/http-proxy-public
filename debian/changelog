@@ -1,3 +1,10 @@
+kproxy (0.6.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Accept inclusive port ranges for HTTP, CONNECT and SOCKS5.
+  * Allow all destination ports except 25 by default for HTTP and CONNECT.
+
+ -- KuronekoServer <mirrors@krnk.org>  Tue, 29 Dec 2026 23:24:00 +0900
+
 kproxy (0.5.0-0ppa1) UNRELEASED; urgency=medium
 
   * Return browsers to the site they asked for after consent.

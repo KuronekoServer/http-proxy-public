@@ -8,6 +8,8 @@ Go 製の軽量な公開フォワードプロキシです。HTTP/1.1、HTTP/2、
 - 送受両側の IP とポートを記録する日次ログ、SHA-256 ハッシュチェーン、CSV・テキスト・元の JSONL 出力
 - Go バイナリに埋め込まれた管理画面。フロントエンドのビルドや外部 CDN は不要です。
 
+[使い方と設定例（Wiki）](https://github.com/KuronekoServer/http-proxy-public/wiki) · [変更履歴](CHANGELOG.md)
+
 ## GitHub Releases からインストール
 
 [Releases](https://github.com/KuronekoServer/http-proxy-public/releases) で Linux amd64・arm64 向けの tar.gz、Ubuntu 向けの .deb、RHEL 系向けの RPM から選びます。公開前の設定、外部からの確認、ログ保全は [公開運用手順](docs/DEPLOY.md) を参照してください。
@@ -19,7 +21,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 ```bash
 set -euo pipefail
 repo=KuronekoServer/http-proxy-public
-ver=0.5.0
+ver=0.6.0
 format=tar
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -98,7 +100,7 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.5.0 の配布版では `kproxy 0.5.0` を表示します。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.6.0 の配布版では `kproxy 0.6.0` を表示します。
 
 ```sh
 go build -trimpath -o kproxy ./cmd/kproxy
@@ -162,6 +164,20 @@ TLS ハンドシェイクの際に、前回の確認から1分を超えていれ
 | `server.policy_url` | `server.terms_url` の旧設定名。両方を設定した場合は `server.terms_url` が優先 |
 
 サービス名と説明は、それぞれ100文字、500文字以内の UTF-8 テキストで指定します。制御文字は使用できません。3つの URL 設定には、ホスト名を含みユーザー情報を含まない HTTP(S) URL を指定します。設定したリンクは案内ページのアクセスログの説明の直下と、エラーページの連絡先の下に表示します。案内とエラーの表示言語は `Accept-Language` で選び、既定は日本語です。案内ページでは `?lang=en` または `?lang=ja` で切り替えられ、設定した名前と説明はどちらの言語でも同じ内容を表示します。
+
+### 宛先ポートの指定
+
+`acl.allowed_ports`（HTTP 転送）、`acl.connect_ports`（HTTPS などの CONNECT）、`socks5.allowed_ports` には、単一の番号と両端を含む範囲を混在させられます。たとえば `[80, 443, "8000-8099"]` は 80、443、8000～8099 番を許可します。番号は 1～65535 で、`[]` はその方式の外部転送をすべて拒否します。
+
+```yaml
+acl:
+  allowed_ports: ["1-24", "26-65535"]
+  connect_ports: ["1-24", "26-65535"]
+socks5:
+  allowed_ports: [80, 443]
+```
+
+上記が既定値です。HTTP 転送と CONNECT は 25 番を除く全ポートを許可します。既存の設定で明示したリストはそのまま適用されます。**CONNECT はトンネル内のプロトコルを検査しないため、HTTPS 以外の TCP 通信も通ります。** 公開時は用途に合わせて許可リストと送信側ファイアウォールを設定してください。
 
 ### Squid の設定との対応
 

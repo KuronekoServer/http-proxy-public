@@ -95,8 +95,9 @@ func start(t *testing.T, load bool) *fixture {
 	cfg.Dashboard.PasswordHash = string(hash)
 	cfg.ACL.AllowClientCIDRs = []string{"127.0.0.0/8"}
 	cfg.ACL.DenyPrivateDestinations = true
-	cfg.ACL.AllowedPorts = []int{up.Listener.Addr().(*net.TCPAddr).Port}
-	cfg.ACL.ConnectPorts = []int{cfg.ACL.AllowedPorts[0], https.Listener.Addr().(*net.TCPAddr).Port}
+	upPort := up.Listener.Addr().(*net.TCPAddr).Port
+	cfg.ACL.AllowedPorts = config.Ports(upPort)
+	cfg.ACL.ConnectPorts = config.Ports(upPort, https.Listener.Addr().(*net.TCPAddr).Port)
 	cfg.SOCKS5.AllowedPorts = cfg.ACL.AllowedPorts
 	cfg.AutoBan.Violations = 2
 	cfg.Limits.PerIPMaxConnections = 2

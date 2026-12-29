@@ -46,9 +46,9 @@ func testConfig(t *testing.T, ports ...int) *config.Config {
 	c.AutoBan.StateFile = ""
 	c.Listen.HTTP = []string{"127.0.0.1:0"}
 	c.ACL.DenyPrivateDestinations = false
-	c.ACL.AllowedPorts = ports
-	c.ACL.ConnectPorts = ports
-	c.SOCKS5.AllowedPorts = ports
+	c.ACL.AllowedPorts = config.Ports(ports...)
+	c.ACL.ConnectPorts = c.ACL.AllowedPorts
+	c.SOCKS5.AllowedPorts = c.ACL.AllowedPorts
 	return c
 }
 func setCert(t *testing.T, c *config.Config) {

@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
+### Added
+
+- `acl.allowed_ports`、`acl.connect_ports`、`socks5.allowed_ports` で単一ポートと範囲を併記できるようにしました（例 `[80, "8000-8099"]`）。
+
+### Changed
+
+- HTTP 転送と CONNECT の宛先ポートの既定値を、25 番を除く全ポートに変更しました。既存の明示的な許可リストと SOCKS5 の既定値は変わりません。CONNECT では HTTPS 以外の TCP 通信も通るため、更新前に許可範囲を確認してください。
+- 重複・隣接するポート範囲を起動時にまとめ、個々のポートを展開せずに検索するようにしました。
+
 ## [0.5.0] - 2026-12-29
 
 ### Added
@@ -83,7 +94,8 @@
 - クライアント側が先に終了したトンネルは、双方向にデータを中継していれば `OK`、片方向でも中継量が 0 バイトなら `CLIENT_CLOSED` と記録するようにしました。TLS の終了通知が届くタイミングで判定が変わる問題を修正しました。
 - SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
-[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/KuronekoServer/http-proxy-public/compare/v0.3.0...v0.3.1

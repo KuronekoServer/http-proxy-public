@@ -48,8 +48,9 @@ limits:
   quic_retry: true # QUIC Retry で通信元アドレスを検証する
 
 acl:
-  allowed_ports: [80, 443, 8080] # 通常の HTTP 転送に許可する宛先ポート
-  connect_ports: [443] # HTTP CONNECT に許可する宛先ポート
+  # 単一ポートと両端を含む範囲を混在可能（例 [80, 443, "8000-8099"]）。[] はすべて拒否
+  allowed_ports: ["1-24", "26-65535"] # HTTP 転送は 25 番以外を許可
+  connect_ports: ["1-24", "26-65535"] # CONNECT も 25 番以外を許可。HTTPS 以外の TCP 通信も通る
   deny_private_destinations: true # プライベート・特殊用途 IP への転送を拒否
   allow_client_cidrs: ["127.0.0.1/32", "::1/128"] # プロキシ利用元の許可範囲。空配列は全許可
   deny_client_cidrs: [] # 明示的に拒否する利用元 IP/CIDR

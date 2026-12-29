@@ -5,6 +5,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -162,14 +163,14 @@ type Limits struct {
 }
 
 type ACL struct {
-	AllowedPorts            []int    `yaml:"allowed_ports"` // plain HTTP forwarding
-	ConnectPorts            []int    `yaml:"connect_ports"` // CONNECT tunnels (Squid: SSL_ports)
-	DenyPrivateDestinations bool     `yaml:"deny_private_destinations"`
-	AllowClientCIDRs        []string `yaml:"allow_client_cidrs"`
-	DenyClientCIDRs         []string `yaml:"deny_client_cidrs"`
-	DenyDestCIDRs           []string `yaml:"deny_dest_cidrs"`
-	DenyDomains             []string `yaml:"deny_domains"`
-	DenyDomainsFile         string   `yaml:"deny_domains_file"`
+	AllowedPorts            []PortRange `yaml:"allowed_ports"` // plain HTTP forwarding
+	ConnectPorts            []PortRange `yaml:"connect_ports"` // CONNECT tunnels (Squid: SSL_ports)
+	DenyPrivateDestinations bool        `yaml:"deny_private_destinations"`
+	AllowClientCIDRs        []string    `yaml:"allow_client_cidrs"`
+	DenyClientCIDRs         []string    `yaml:"deny_client_cidrs"`
+	DenyDestCIDRs           []string    `yaml:"deny_dest_cidrs"`
+	DenyDomains             []string    `yaml:"deny_domains"`
+	DenyDomainsFile         string      `yaml:"deny_domains_file"`
 }
 
 type AutoBan struct {
@@ -200,7 +201,7 @@ type Consent struct {
 }
 
 type SOCKS5 struct {
-	AllowedPorts []int `yaml:"allowed_ports"`
+	AllowedPorts []PortRange `yaml:"allowed_ports"`
 }
 
 type Log struct {
@@ -214,7 +215,7 @@ type Log struct {
 	Level         string `yaml:"level"` // operational log level: debug|info|warn|error
 }
 
-// Default returns a configuration with safe defaults for a public proxy.
+// Default returns the configuration used for omitted YAML fields.
 func Default() *Config {
 	return &Config{
 		Server: Server{
@@ -255,8 +256,8 @@ func Default() *Config {
 			QUICRetry:             true,
 		},
 		ACL: ACL{
-			AllowedPorts:            []int{80, 443, 8080},
-			ConnectPorts:            []int{443},
+			AllowedPorts:            []PortRange{{1, 24}, {26, 65535}},
+			ConnectPorts:            []PortRange{{1, 24}, {26, 65535}},
 			DenyPrivateDestinations: true,
 		},
 		AutoBan: AutoBan{
@@ -270,7 +271,7 @@ func Default() *Config {
 			StateFile:   "bans.json",
 		},
 		Consent: Consent{Duration: Duration{24 * time.Hour}, Difficulty: 18, StateFile: "consents.json"},
-		SOCKS5:  SOCKS5{AllowedPorts: []int{80, 443}},
+		SOCKS5:  SOCKS5{AllowedPorts: Ports(80, 443)},
 		Log: Log{
 			Dir:           "logs",
 			RetentionDays: 180,
@@ -290,7 +291,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	dec := yaml.NewDecoder(strings.NewReader(string(b)))
+	dec := yaml.NewDecoder(bytes.NewReader(b))
 	dec.KnownFields(true)
 	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -408,14 +409,14 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	for name, ports := range map[string][]int{
+	for name, ports := range map[string][]PortRange{
 		"acl.allowed_ports":    c.ACL.AllowedPorts,
 		"acl.connect_ports":    c.ACL.ConnectPorts,
 		"socks5.allowed_ports": c.SOCKS5.AllowedPorts,
 	} {
 		for _, p := range ports {
-			if p < 1 || p > 65535 {
-				add("%s: invalid port %d", name, p)
+			if p.First < 1 || p.Last > 65535 || p.First > p.Last {
+				add("%s: invalid port range %d-%d (expected 1..65535 in ascending order)", name, p.First, p.Last)
 			}
 		}
 	}

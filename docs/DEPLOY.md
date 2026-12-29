@@ -1,4 +1,4 @@
-# kproxy v0.5.0 公開運用手順
+# kproxy v0.6.0 公開運用手順
 
 Ubuntu 24.04 LTS の専用サーバーを使う例です。一般利用者に HTTPS プロキシを 8443/TCP、HTTP/3 プロキシを 8443/UDP で公開します。管理画面は 127.0.0.1:9090 に置き、SSH でアクセスします。コマンドは Bash 用です。例のホスト名、メールアドレス、利用方針の URL、検証端末の IP は実際の値に置き換えてください。
 
@@ -51,7 +51,7 @@ ip -br address
 
 ## 3. GitHub Release からインストール
 
-以下の手順で [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から `v0.5.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
+以下の手順で [GitHub Releases](https://github.com/KuronekoServer/http-proxy-public/releases) から `v0.6.0` をインストールします。Ubuntu では .deb を選ぶと専用ユーザー、systemd ユニット、設定と保存先が用意されます。Debian は Ubuntu PPA を追加せず、同じアーキテクチャの Release .deb が対象環境でインストールできることを試験機で確認するか、tar.gz を使います。Release の .deb は Ubuntu 24.04 のランナーでビルドされます。
 
 `gh attestation verify` を備えた最新版の GitHub CLI を導入し、一般ユーザーで GitHub に認証します。ディストリビューションの `gh` が古い場合は公式 Linux インストール手順を使います。SHA-256 でダウンロード内容を照合し、ビルド証明で配布元リポジトリ、ワークフロー、タグを照合します。両方の検証に成功してからインストールします。[GitHub CLI の Linux インストール](https://github.com/cli/cli/blob/trunk/docs/install_linux.md#debian) · [gh attestation verify](https://cli.github.com/manual/gh_attestation_verify)
 
@@ -61,7 +61,7 @@ gh auth status || gh auth login --hostname github.com --web
 (
   set -euo pipefail
   repo=KuronekoServer/http-proxy-public
-  ver=0.5.0
+  ver=0.6.0
   format=deb                   # tar.gz を使う場合は tar
   case "$(dpkg --print-architecture)" in
     amd64) arch=amd64 ;;
@@ -242,7 +242,7 @@ dashboard:
 - **バージョン表示とヘッダー**。`suppress_version` は案内・応答から製品バージョンを隠します。通常の HTTP 転送では `via: true` が要求と応答にプロキシ名を付加し、経路の特定やループの診断に役立ちます。`forwarded_for: "delete"` は利用者 IP と持ち込まれた X-Forwarded-For の転送を抑えます。宛先で利用元を把握する必要がある場合、`"on"` は受信した一覧に接続元 IP を追加します。`"off"` は末尾に `unknown` を追加し、`"transparent"` は受信値を維持します。後者2つも受信済みの値を渡すため、公開前に開示方針を確認します。いずれもプロキシ内のアクセスログは実際のソケットから利用元を取得します。CONNECT トンネル内部へのヘッダー追加は行いません。
 - **公開ポート**。`https` は TLS 上の HTTP/1.1・HTTP/2、`http3` は QUIC 上の HTTP/3 です。同じ番号でも TCP と UDP を別々に開けます。互換性のために平文 HTTP が必要なら `http: [":8080"]`、平文 SOCKS5 が必要なら `socks5: [":1080"]` を追加します。平文ではプロキシまでの接続先情報などが経路上から読めます。SOCKS5 を TLS で保護できる端末には `socks5_tls: [":1081"]` を使えます。SOCKS5 は認証なしの TCP CONNECT のみです。HTTP/3 の CONNECT-UDP も未対応です。HTTP/3 を使わない場合は `http3: []` にし、UDP も閉じます。既定の HTTP 待受を残さないため `http: []` は明示します。
 - **負荷上限**。この例の値は小規模公開の初期値です。全体の受付接続数と同時 HTTP 要求数にそれぞれ上限を置きます。利用者ごとの同時数、秒間接続・要求、バースト、上下合計帯域を制限し、共用 NAT の誤制限を監視します。宛先の同時数、レート、帯域も絞り、複数利用者から同じ宛先への集中を抑えます。HTTP の再利用要求も宛先レートに算入されます。利用者の IPv6 は `ipv6_prefix_len`、宛先の IPv6 は固定の /64 で集計します。`MB` は 1024 の累乗のバイト単位です。短いヘッダー・接続タイムアウトと、無通信・総継続時間・ストリーム数の上限により、低速接続や長時間の占有を抑えます。QUIC Retry は送信元アドレスを検証します。
-- **ACL**。通常の HTTP 転送、HTTP CONNECT、SOCKS5 はそれぞれの許可ポートを使います。CONNECT は 443 に限定し、SMTP などを許可リストに入れません。ポート制限はトンネル内のプロトコルまで識別しません。`deny_private_destinations` はローカル・プライベート・特殊用途宛先を防ぎます。社内で使う公開アドレスなどは `deny_dest_cidrs` に、悪用が確認された接続元は `deny_client_cidrs` に追加します。`deny_domains` はサブドメインにも適用され、追加ファイルを使う場合は `deny_domains_file: /etc/kproxy/deny-domains.txt` のように絶対パスを指定し、1行1ドメインで管理します。宛先 IP の直接指定にも対処が必要な場合は IP の拒否リストと併用します。
+- **ACL**。HTTP 転送と CONNECT の既定値はどちらも `["1-24", "26-65535"]`（25 番以外）です。SOCKS5 の既定値は `[80, 443]` です。各リストには `[80, 443, "8000-8099"]` のように単一ポートと両端を含む範囲を指定できます。CONNECT はトンネル内のプロトコルを識別しないため、この公開運用例では HTTP 転送を 80・443 番、CONNECT を 443 番に絞り、手順 6 の送信側ファイアウォールでも制限します。`deny_private_destinations` はローカル・プライベート・特殊用途宛先を防ぎます。社内で使う公開アドレスなどは `deny_dest_cidrs` に、悪用が確認された接続元は `deny_client_cidrs` に追加します。`deny_domains` はサブドメインにも適用され、追加ファイルを使う場合は `deny_domains_file: /etc/kproxy/deny-domains.txt` のように絶対パスを指定し、1行1ドメインで管理します。宛先 IP の直接指定にも対処が必要な場合は IP の拒否リストと併用します。
 - **自動 BAN**。`autoban.enabled: true` のとき、IPv4 は IP、IPv6 は `ipv6_prefix_len` 単位で数えます。`exempt_cidrs` は集計と自動 BAN の対象外です。利用者単位の制限も外れるため、広い範囲を指定せず、空のまま始めます。
   - この例では、従来の対象違反が1分間に100回に達すると BAN します。以下の条件はそれぞれ独立して判定します。追加の回数設定は省略または `0` で無効です。
   - `trap_domains` に指定したドメインとそのサブドメインへの要求を拒否し、1回で BAN します。`deny_domains` と同じ書き方です。免除した利用者の要求も拒否します。

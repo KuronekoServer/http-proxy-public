@@ -27,6 +27,58 @@ func TestSpecial(t *testing.T) {
 	}
 }
 
+func TestDefaultPorts(t *testing.T) {
+	c := config.Default()
+	c.AutoBan.StateFile = ""
+	g, err := New(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for port := -1; port <= 65536; port++ {
+		web := port >= 1 && port <= 65535 && port != 25
+		socks := port == 80 || port == 443
+		if (g.CheckPort(port, KindHTTP) == OK) != web || (g.CheckPort(port, KindConnect) == OK) != web ||
+			(g.CheckPort(port, KindSOCKS) == OK) != socks {
+			t.Fatalf("incorrect default policy for port %d", port)
+		}
+	}
+}
+
+func TestPortRanges(t *testing.T) {
+	c := config.Default()
+	c.AutoBan.StateFile = ""
+	c.ACL.AllowedPorts = []config.PortRange{
+		{First: 83, Last: 85}, {First: 80, Last: 82}, {First: 80, Last: 80},
+		{First: 84, Last: 90}, {First: 92, Last: 92},
+		{First: 65535, Last: 65535}, {First: 25, Last: 25}, {First: 1000, Last: 2000},
+	}
+	c.ACL.ConnectPorts = nil
+	c.SOCKS5.AllowedPorts = []config.PortRange{{First: 1, Last: 65535}}
+	g, err := New(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.httpPorts) != 5 || len(g.socksPorts) != 1 || c.ACL.AllowedPorts[0].First != 83 {
+		t.Fatal("expected compact intervals without changing config")
+	}
+	for port := 1; port <= 65535; port++ {
+		web := port == 25 || port >= 80 && port <= 90 || port == 92 || port >= 1000 && port <= 2000 || port == 65535
+		if (g.CheckPort(port, KindHTTP) == OK) != web || g.CheckPort(port, KindConnect) != PortDenied ||
+			g.CheckPort(port, KindSOCKS) != OK {
+			t.Fatalf("incorrect custom policy for port %d", port)
+		}
+	}
+}
+
+func BenchmarkCheckPort(b *testing.B) {
+	cfg := config.Default()
+	g := Guard{connectPorts: portSet(cfg.ACL.ConnectPorts)}
+	b.ReportAllocs()
+	for b.Loop() {
+		g.CheckPort(443, KindConnect)
+	}
+}
+
 func TestACL(t *testing.T) {
 	c := config.Default()
 	c.AutoBan.StateFile = ""
