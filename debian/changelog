@@ -1,3 +1,10 @@
+kproxy (0.7.0-0ppa1) UNRELEASED; urgency=medium
+
+  * Support proxy prompts before consent on TLS listeners.
+  * Preserve the consent port and the original URL on HTTP/2 and HTTP/3.
+
+ -- KuronekoServer <mirrors@krnk.org>  Thu, 31 Dec 2026 00:30:00 +0900
+
 kproxy (0.6.0-0ppa1) UNRELEASED; urgency=medium
 
   * Accept inclusive port ranges for HTTP, CONNECT and SOCKS5.

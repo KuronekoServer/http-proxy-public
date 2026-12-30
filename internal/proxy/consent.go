@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/bits"
 	"mime"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -115,6 +116,34 @@ func siteScheme(r *http.Request) string {
 		return "https"
 	}
 	return "http"
+}
+
+// Keep the configured hostname even when the request targets a different
+// site. A tunnel can also serve our own TLS page on 443 without a TCP
+// HTTPS listener (e.g. a SOCKS-only proxy).
+func (x *session) consentURL() string {
+	s := x.server
+	scheme, standard := "http", uint16(80)
+	if s.cert != nil {
+		scheme, standard = "https", 443
+	}
+	port := standard
+	if x.ci.name == scheme {
+		port = x.ci.local.Port()
+	} else {
+		for _, endpoint := range s.endpoints[scheme] {
+			addr := netip.MustParseAddrPort(endpoint)
+			if !addr.Addr().IsLoopback() || x.ci.local.Addr().IsLoopback() {
+				port = addr.Port()
+				break
+			}
+		}
+	}
+	host := s.cfg.Server.VisibleHostname
+	if port != standard && port != 0 {
+		host = net.JoinHostPort(host, strconv.Itoa(int(port)))
+	}
+	return scheme + "://" + host + "/"
 }
 
 func sameOrigin(r *http.Request) bool {

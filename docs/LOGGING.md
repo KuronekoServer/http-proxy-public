@@ -31,7 +31,7 @@
 
 `consent.enabled: true` のとき、同意を受け付けると `result=CONSENT_ACCEPTED`、`method=POST`、`status=303` の行を1件記録します。`dest_host` は `server.visible_hostname`、`url` はたとえば `https://proxy.example.com/consent/v1` です。末尾の `v1` は `consent.terms_version` で、空文字なら `/consent/` で終わります。接続元の IP・ポートと開始・終了日時も記録します。プロキシ自身への CONNECT や SOCKS5 の中で同意した場合は、同じ `conn_id` でトンネルの行も残ります。
 
-未同意で外部に接続しようとした場合は `result=DENIED_CONSENT` です。受付時の拒否と同じ形式（`method=ACCEPT`、`status=0`）で集約し、宛先は記録しません。実際の応答は HTTP では 403（ブラウザーを案内ページへ移動させるときは 302）、SOCKS5 では 2 です。
+未同意で外部に接続しようとした場合は `result=DENIED_CONSENT` です。受付時の拒否と同じ形式（`method=ACCEPT`、`status=0`）で集約し、宛先は記録しません。実際の応答は HTTP では 403、案内ページへの転送は 302、TLS プロキシで未同意のページ表示や CONNECT に認証情報がなければ 407、SOCKS5 では 2 です。プロキシ認証の入力は同意として記録しません。
 
 同意は接続元 IP（IPv6 は既定で /64）単位です。同じ IP を共有するほかの人も利用でき、同意操作は自動化もできます。ログだけで誰が規約を読んだかは判断できません。
 

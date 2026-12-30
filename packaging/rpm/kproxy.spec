@@ -67,6 +67,9 @@ getent passwd kproxy >/dev/null || useradd -r -g kproxy -d /var/lib/kproxy -M -s
 %dir %attr(0750,kproxy,kproxy) %{_localstatedir}/log/kproxy
 
 %changelog
+* Thu Dec 31 2026 KuronekoServer <mirrors@krnk.org> - 0.7.0-1
+- Add TLS proxy prompts and preserve the original URL after consent.
+
 * Tue Dec 29 2026 KuronekoServer <mirrors@krnk.org> - 0.6.0-1
 - Support port ranges and allow all ports except 25 by default for HTTP and CONNECT.
 

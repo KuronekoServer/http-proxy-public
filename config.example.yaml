@@ -79,7 +79,7 @@ autoban:
   exempt_cidrs: [] # 自動 BAN と利用者単位の制限を免除する範囲
 
 consent:
-  enabled: false # 利用前に案内ページで利用規約とプライバシーポリシーへの同意を求める
+  enabled: false # 同意を必須にする。TLS プロキシでは未同意のページ表示と CONNECT に 407 を返す
   duration: 24h # 同じ接続元 IP（IPv6 は ipv6_prefix_len 単位）で同意が有効な期間
   terms_version: "" # 規約の版。半角英数字と . _ - で32文字以内。変更すると再同意が必要
   difficulty: 18 # ブラウザーで計算する SHA-256 の先頭のゼロビット数（0～24）

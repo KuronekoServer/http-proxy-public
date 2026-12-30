@@ -21,7 +21,7 @@ GitHub CLI (`gh`) で認証してから、空の作業ディレクトリで実�
 ```bash
 set -euo pipefail
 repo=KuronekoServer/kproxy
-ver=0.6.0
+ver=0.7.0
 format=tar
 case "$(uname -m)" in
   x86_64) arch=amd64 ;;
@@ -122,7 +122,7 @@ systemctl status kproxy
 
 ## ビルドと起動
 
-Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.6.0 の配布版では `kproxy 0.6.0` を表示します。
+Go 1.26.12 以降を使います。Windows では実行ファイル名を `kproxy.exe` に変更してください。通常のビルドでは `kproxy version` が `kproxy dev`、タグ v0.7.0 の配布版では `kproxy 0.7.0` を表示します。
 
 ```sh
 go build -trimpath -o kproxy ./cmd/kproxy

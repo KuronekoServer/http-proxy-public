@@ -187,6 +187,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		x.reject(w, r, reason, nil)
 		return
 	}
+	// A browser may keep sending cached proxy credentials after consent.
+	r.Header.Del("Proxy-Authorization")
 	x.forward(w, r, &u, upgrade)
 }
 

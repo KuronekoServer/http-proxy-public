@@ -19,6 +19,7 @@
 <dd>{{if .When.IsZero}}{{if .English}}No end date{{else}}期限なし{{end}}{{else}}<time datetime="{{.When.Format `2006-01-02T15:04:05Z07:00`}}">{{.When.Format `2006-01-02 15:04:05 MST (-0700)`}}</time>{{end}}</dd>
 {{else}}
 {{if .ConsentURL}}
+{{if .ProxyAuthPrompt}}<p>{{if .English}}Do not enter a real username or password. You can cancel the sign-in prompt and open the link below.{{else}}実際のユーザー名やパスワードは入力しないでください。認証画面をキャンセルして、下のリンクから同意できます。{{end}}</p>{{end}}
 <p>{{if .English}}To use this proxy, open the page below and agree to {{template "agreement-names" .}}.{{else}}このプロキシを利用するには、次のページを開き、{{template "agreement-names" .}}に同意してください。{{end}}</p>
 <p><a href="{{.ConsentURL}}{{if .ReturnToken}}?return={{.ReturnToken}}{{end}}">{{.ConsentURL}}</a></p>
 {{else}}

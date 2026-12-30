@@ -4,7 +4,18 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
 ### Added
+
+- `consent.enabled: true` の TLS プロキシは、未同意のブラウザーのページ表示と CONNECT に 407、認証情報付きの再要求に 302 を返します。入力だけでは同意は成立しません。同意済み・免除対象の接続元と平文プロキシには認証を求めません。
+- [HTTPS の接続エラー時に同意画面を開く拡張機能](tools/consent-extension/README.md)を追加しました。Chromium 系デスクトップブラウザー向けの任意の補助機能です。
+
+### Fixed
+
+- 同意ページへの案内に実際の待受ポートを含め、HTTP/2・HTTP/3 経由で開いた HTTP ページでも同意後に元の URL に戻れるようにしました。ページ表示と明示された要求を判別し、埋め込みやデータ取得への誤転送を減らしました。
+
+### Distribution
 
 - AlmaLinux・Rocky Linux・RHEL 9 / 10 向けの [署名付き DNF リポジトリ](https://kuronekoserver.github.io/kproxy/kproxy.repo) を開設しました。v0.6.0 から x86_64・aarch64 の RPM を提供します。
 
@@ -98,7 +109,8 @@
 - クライアント側が先に終了したトンネルは、双方向にデータを中継していれば `OK`、片方向でも中継量が 0 バイトなら `CLIENT_CLOSED` と記録するようにしました。TLS の終了通知が届くタイミングで判定が変わる問題を修正しました。
 - SOCKS5 の未対応コマンドへの拒否応答が TCP リセットで失われないようにしました。
 
-[Unreleased]: https://github.com/KuronekoServer/kproxy/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/KuronekoServer/kproxy/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/KuronekoServer/kproxy/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/KuronekoServer/kproxy/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/KuronekoServer/kproxy/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/KuronekoServer/kproxy/compare/v0.3.1...v0.4.0

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"html/template"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -151,7 +152,7 @@ var statusJapanese = map[int]string{
 
 type pageData struct {
 	config.Server
-	Blocked                          bool
+	Blocked, ProxyAuthPrompt         bool
 	Style                            template.CSS
 	Lang, Name, Description          string
 	Status, Message, Client, Contact string
@@ -288,15 +289,24 @@ func (x *session) render(w http.ResponseWriter, r *http.Request, code int, reaso
 			title = pageText{"アクセスログの上限超過", "Daily access log limit reached"}
 		}
 		if reason == guard.ConsentDenied {
-			scheme := "http"
-			if s.cert != nil {
-				scheme = "https"
-			}
-			data.ConsentURL = scheme + "://" + cfg.VisibleHostname + "/"
+			data.ConsentURL = x.consentURL()
 			title = pageText{"利用には同意が必要です", "Agreement required"}
-			if code == http.StatusFound {
+			if code == http.StatusProxyAuthRequired {
+				data.ProxyAuthPrompt = true
+				w.Header().Set("Proxy-Authenticate", `Basic realm="Consent required at `+data.ConsentURL+` - do not enter real credentials"`)
+			}
+			if code == http.StatusFound && r.Method == http.MethodConnect {
+				// CONNECT carries no page path. Never fabricate a return URL.
+				w.Header().Set("Location", data.ConsentURL)
+			} else if code == http.StatusFound {
 				location := data.ConsentURL
-				data.ReturnToken = s.returnToken(x.ci.client.Addr(), r.URL.String(), time.Now())
+				target := *r.URL
+				if r.ProtoMajor >= 2 {
+					// As in ServeHTTP, plain HTTP requests over a secure
+					// proxy have :authority in Host and a relative URL.
+					target.Scheme, target.Host = "http", r.Host
+				}
+				data.ReturnToken = s.returnToken(x.ci.client.Addr(), target.String(), time.Now())
 				if data.ReturnToken != "" {
 					location += "?return=" + data.ReturnToken
 				}
@@ -342,8 +352,29 @@ func (s *Server) proxyStatus(w http.ResponseWriter, kind string, reason guard.Re
 // must get an error, not a page in place of their file. CONNECT has no such
 // option: browsers ignore its reply.
 func wantsConsentPage(r *http.Request) bool {
-	return r.Method == http.MethodGet &&
-		strings.Contains(strings.ToLower(strings.Join(r.Header.Values("Accept"), ",")), "text/html")
+	if r.Method != http.MethodGet || r.ContentLength > 0 || r.Header.Get("Upgrade") != "" {
+		return false
+	}
+	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" {
+		return dest == "document"
+	}
+	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" {
+		return mode == "navigate"
+	}
+	for _, line := range r.Header.Values("Accept") {
+		for item := range strings.SplitSeq(line, ",") {
+			kind, params, err := mime.ParseMediaType(item)
+			if err == nil && (kind == "text/html" || kind == "application/xhtml+xml") {
+				if q, ok := params["q"]; ok {
+					if weight, err := strconv.ParseFloat(q, 64); err != nil || !(weight > 0 && weight <= 1) {
+						continue
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Reason, err error) {
@@ -354,7 +385,13 @@ func (x *session) reject(w http.ResponseWriter, r *http.Request, reason guard.Re
 	case guard.BadRequest:
 		status, kind, msg = 400, "http_request_error", pageText{"リクエストの形式が正しくありません。", "The request format is invalid."}
 	case guard.ConsentDenied:
-		if wantsConsentPage(r) {
+		navigation := wantsConsentPage(r)
+		// Only offer Basic on an encrypted proxy connection. Ignore the
+		// credentials entirely. The consent form is still mandatory.
+		prompt := r.TLS != nil && (navigation || r.Method == http.MethodConnect)
+		if prompt && r.Header.Get("Proxy-Authorization") == "" {
+			status = http.StatusProxyAuthRequired
+		} else if navigation || prompt {
 			status = http.StatusFound
 		}
 	case guard.DestIPDenied:

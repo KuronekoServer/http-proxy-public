@@ -44,6 +44,11 @@ func consentConfig(t *testing.T, ports ...int) *config.Config {
 	return c
 }
 
+func consentOrigin(s *Server, scheme string) string {
+	_, port, _ := net.SplitHostPort(s.endpoints[scheme][0])
+	return scheme + "://" + net.JoinHostPort(s.cfg.Server.VisibleHostname, port)
+}
+
 func pageChallenge(t *testing.T, html string) string {
 	t.Helper()
 	_, tail, ok := strings.Cut(html, `name="challenge" value="`)
@@ -329,13 +334,13 @@ func TestConsentDenials(t *testing.T) {
 		}}
 	}
 	startServer(t, s)
-	denied := func(r *http.Response, major int) {
+	denied := func(r *http.Response, major, status int) {
 		t.Helper()
-		if r.StatusCode != 403 || r.ProtoMajor != major || major == 1 && !r.Close || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_CONSENT") {
+		if r.StatusCode != status || r.ProtoMajor != major || major == 1 && !r.Close || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_CONSENT") {
 			t.Fatal(r.Status, r.Proto, r.Header)
 		}
 		html := body(t, r)
-		assertPageText(t, html, []string{"DENIED_CONSENT", `href="https://proxy.example.com/"`}, []string{"<form", "<script"})
+		assertPageText(t, html, []string{"DENIED_CONSENT", `href="` + consentOrigin(s, "https") + `/"`}, []string{"<form", "<script"})
 		assertPageCSP(t, r.Header, html)
 	}
 	for _, listener := range []string{"http", "https"} {
@@ -351,7 +356,11 @@ func TestConsentDenials(t *testing.T) {
 			_, err := fmt.Fprintf(c, "%s %s HTTP/1.1\r\nHost: other.example:443\r\n\r\n", method, target)
 			check(t, err)
 			br := bufio.NewReader(c)
-			denied(readResponse(t, br, 403), 1)
+			status := 403
+			if listener == "https" && method == "CONNECT" {
+				status = 407
+			}
+			denied(readResponse(t, br, status), 1, status)
 			if _, err := br.ReadByte(); err != io.EOF {
 				t.Fatal("still open", err)
 			}
@@ -368,7 +377,11 @@ func TestConsentDenials(t *testing.T) {
 			req.Host = "example.org:443"
 			r, err := tr.RoundTrip(req)
 			check(t, err)
-			denied(r, major)
+			status := 403
+			if method == "CONNECT" {
+				status = 407
+			}
+			denied(r, major, status)
 		}
 	}
 	for _, name := range []string{"socks5", "socks5_tls"} {
@@ -455,7 +468,7 @@ func TestConsentRefusals(t *testing.T) {
 	s, stop := start(t, cfg)
 	for range 10 {
 		_, html := requestPage(t, s, "http://other.example/", "en", 403)
-		assertPageText(t, html, []string{"http://proxy.example.com/", "agree"}, []string{"<form", "<script"})
+		assertPageText(t, html, []string{consentOrigin(s, "http") + "/", "agree"}, []string{"<form", "<script"})
 	}
 	stop()
 	var repeats []int
@@ -501,6 +514,144 @@ func TestMissingCertificate(t *testing.T) {
 	}
 }
 
+func TestConsentProxyAuthRedirect(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Proxy-Authorization") != "" {
+			t.Error("proxy credentials reached origin")
+		}
+		fmt.Fprint(w, "forwarded")
+	}))
+	defer up.Close()
+	cfg := consentConfig(t, int(addr(up.Listener.Addr()).Port()))
+	cfg.ACL.AllowClientCIDRs = []string{"127.0.0.1/32"}
+	setCert(t, cfg)
+	cfg.Listen.HTTPS, cfg.Listen.HTTP3 = cfg.Listen.HTTP, cfg.Listen.HTTP
+	s, stop := start(t, cfg)
+	client := netip.MustParseAddr("127.0.0.1")
+	origin := consentOrigin(s, "https") + "/"
+	const auth = "Basic ZHVtbXk6ZHVtbXk="
+	for major, listener := range map[int]string{1: "https", 2: "https", 3: "http3"} {
+		tr := consentTransport(t, major)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for _, method := range []string{"GET", "CONNECT"} {
+			for _, retry := range []bool{false, true} {
+				req, err := http.NewRequestWithContext(ctx, method, "https://"+s.endpoints[listener][0], nil)
+				check(t, err)
+				req.Host = "other.example:443"
+				req.Header.Set("Accept", "text/html")
+				if retry {
+					req.Header.Set("Proxy-Authorization", auth)
+				}
+				var res *http.Response
+				if major == 1 {
+					c := tls.Client(dial(t, s, listener), &tls.Config{InsecureSkipVerify: true})
+					defer c.Close()
+					req.URL.Host, req.URL.Scheme = req.Host, "http"
+					if method == "CONNECT" {
+						req.URL.Scheme = ""
+					}
+					check(t, req.WriteProxy(c))
+					res, err = http.ReadResponse(bufio.NewReader(c), req)
+				} else {
+					res, err = tr.RoundTrip(req)
+				}
+				check(t, err)
+				html := body(t, res)
+				if res.ProtoMajor != major || res.Header.Get("Cache-Control") != "no-store" ||
+					!strings.Contains(res.Header.Get("Proxy-Status"), "DENIED_CONSENT") || strings.Contains(html, auth) {
+					t.Fatal(res.Status, res.Proto, res.Header)
+				}
+				challenge, dest := res.Header.Get("Proxy-Authenticate"), res.Header.Get("Location")
+				if !retry {
+					assertPageText(t, html, []string{"パスワードは入力しないでください"}, nil)
+					if res.StatusCode != 407 || !strings.Contains(challenge, origin) || dest != "" || !strings.Contains(challenge, "do not enter real credentials") {
+						t.Fatal(res.Status, res.Header)
+					}
+				} else if res.StatusCode != 302 || challenge != "" || (method == "CONNECT" && dest != origin) ||
+					(method == "GET" && !strings.HasPrefix(dest, origin+"?return=")) {
+					t.Fatal(res.Status, res.Header)
+				}
+			}
+		}
+	}
+	if _, ok := s.guard.Consent(client); ok || len(s.guard.Bans()) != 0 {
+		t.Fatal("credentials granted consent or caused a ban")
+	}
+	h, _ := requestPage(t, s, up.URL+"/", "en", 403)
+	if h.Get("Proxy-Authenticate") != "" {
+		t.Fatal("plaintext proxy requested credentials")
+	}
+	for _, tc := range []struct {
+		request string
+		code    int
+	}{
+		{"GET http://other.example/", 302},
+		{"CONNECT other.example:443", 403},
+	} {
+		c := dial(t, s, "http")
+		_, err := fmt.Fprintf(c, "%s HTTP/1.1\r\nHost: other.example\r\nAccept: text/html\r\n\r\n", tc.request)
+		check(t, err)
+		res := readResponse(t, bufio.NewReader(c), tc.code)
+		body(t, res)
+		c.Close()
+		if res.Header.Get("Proxy-Authenticate") != "" {
+			t.Fatal("plaintext proxy requested credentials")
+		}
+	}
+	_, html := requestPage(t, s, "/", "en", 200)
+	pageChallenge(t, html)
+	if !s.guard.AcceptConsent(client) {
+		t.Fatal("grant")
+	}
+	c := tls.Client(dial(t, s, "https"), &tls.Config{InsecureSkipVerify: true})
+	defer c.Close()
+	_, err := fmt.Fprintf(c, "GET %s/ HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: %s\r\nAccept: text/html\r\nConnection: close\r\n\r\n", up.URL, auth)
+	check(t, err)
+	if got := body(t, readResponse(t, bufio.NewReader(c), 200)); got != "forwarded" {
+		t.Fatal(got)
+	}
+	stop()
+	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, raw []byte) bool {
+		if strings.Contains(string(raw), auth) || r.Result == string(guard.ConsentAccepted) {
+			t.Error("unexpected credentials or consent in log")
+		}
+		return true
+	}))
+}
+
+func TestConsentPromptExemptions(t *testing.T) {
+	for _, mode := range []string{"disabled", "consent", "autoban"} {
+		t.Run(mode, func(t *testing.T) {
+			c := consentConfig(t)
+			setCert(t, c)
+			c.Listen.HTTPS = c.Listen.HTTP
+			switch mode {
+			case "disabled":
+				c.Consent.Enabled = false
+			case "consent":
+				c.Consent.ExemptCIDRs = []string{"127.0.0.1/32"}
+			case "autoban":
+				c.AutoBan.ExemptCIDRs = []string{"127.0.0.0/8"}
+			}
+			c.AutoBan.Violations = 100
+			s, _ := start(t, c)
+			for _, target := range []string{"GET http://example.test/", "CONNECT example.test:443"} {
+				conn := tls.Client(dial(t, s, "https"), &tls.Config{InsecureSkipVerify: true})
+				defer conn.Close()
+				_, err := fmt.Fprintf(conn, "%s HTTP/1.1\r\nHost: example.test:443\r\nAccept: text/html\r\n\r\n", target)
+				check(t, err)
+				// Empty port ACLs still apply, proving that the prompt alone was skipped.
+				r := readResponse(t, bufio.NewReader(conn), 403)
+				body(t, r)
+				if r.Header.Get("Proxy-Authenticate") != "" || !strings.Contains(r.Header.Get("Proxy-Status"), "DENIED_PORT") {
+					t.Fatal(r.Header)
+				}
+			}
+		})
+	}
+}
+
 func TestConsentRedirect(t *testing.T) {
 	s, _ := start(t, consentConfig(t, 80))
 	const html = "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n"
@@ -510,6 +661,12 @@ func TestConsentRedirect(t *testing.T) {
 		returnToken                   bool
 	}{
 		{"browser", "GET", "http://other.example/a?b=c", html, 302, true},
+		{"navigation", "GET", "http://other.example/", "Sec-Fetch-Mode: navigate\r\nAccept: */*\r\n", 302, true},
+		{"document", "GET", "http://other.example/", "Sec-Fetch-Dest: document\r\n", 302, true},
+		{"xhtml", "GET", "http://other.example/", "Accept: application/xhtml+xml\r\n", 302, true},
+		{"fetch", "GET", "http://other.example/", html + "Sec-Fetch-Dest: empty\r\n", 403, false},
+		{"iframe", "GET", "http://other.example/", html + "Sec-Fetch-Dest: iframe\r\nSec-Fetch-Mode: navigate\r\n", 403, false},
+		{"excluded", "GET", "http://other.example/", "Accept: text/html;q=0, */*\r\n", 403, false},
 		{"absolute https", "GET", "https://other.example/", html, 302, true},
 		{"too long", "GET", "http://other.example/" + strings.Repeat("a", maxReturnURL), html, 302, false},
 		{"program", "GET", "http://other.example/", "Accept: */*\r\n", 403, false},
@@ -525,7 +682,7 @@ func TestConsentRedirect(t *testing.T) {
 			r := readResponse(t, bufio.NewReader(c), tc.want)
 			location := ""
 			if tc.want == 302 {
-				location = "http://proxy.example.com/"
+				location = consentOrigin(s, "http") + "/"
 			}
 			if tc.returnToken {
 				u, err := r.Location()
@@ -543,8 +700,59 @@ func TestConsentRedirect(t *testing.T) {
 			body(t, r)
 		})
 	}
-	if s.stats.Snapshot().Denied["DENIED_CONSENT"] != 7 {
+	if s.stats.Snapshot().Denied["DENIED_CONSENT"] != 13 {
 		t.Fatal(s.stats.Snapshot())
+	}
+}
+
+func TestConsentURL(t *testing.T) {
+	cfg := consentConfig(t)
+	setCert(t, cfg)
+	s, err := newServer(cfg, nil)
+	check(t, err)
+	s.endpoints["https"] = []string{"127.0.0.1:8443", "[::]:26024", "[::]:443"}
+	for _, tc := range []struct{ listener, local, want string }{
+		{"http", "192.0.2.1:26021", "https://proxy.example.com:26024/"},
+		{"https", "192.0.2.1:26024", "https://proxy.example.com:26024/"},
+		{"https", "192.0.2.1:443", "https://proxy.example.com/"},
+		{"http3", "[2001:db8::1]:9443", "https://proxy.example.com:26024/"},
+	} {
+		x := &session{server: s, ci: &connection{name: tc.listener, local: netip.MustParseAddrPort(tc.local)}}
+		if got := x.consentURL(); got != tc.want {
+			t.Errorf("%s %s: got %s, want %s", tc.listener, tc.local, got, tc.want)
+		}
+	}
+}
+
+func TestConsentSecureListenerRedirect(t *testing.T) {
+	cfg := consentConfig(t)
+	setCert(t, cfg)
+	cfg.Listen.HTTPS, cfg.Listen.HTTP3 = cfg.Listen.HTTP, cfg.Listen.HTTP
+	s, _ := start(t, cfg)
+	for major, listener := range map[int]string{2: "https", 3: "http3"} {
+		tr := consentTransport(t, major)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", "https://"+s.endpoints[listener][0]+"/a%2Fb?c=d", nil)
+		check(t, err)
+		req.Host = "other.example:8080"
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Proxy-Authorization", "Basic ZHVtbXk6ZHVtbXk=")
+		r, err := tr.RoundTrip(req)
+		check(t, err)
+		body(t, r)
+		if r.StatusCode != 302 {
+			t.Fatal(r.Status, r.Proto, r.Header)
+		}
+		location, err := r.Location()
+		check(t, err)
+		if r.ProtoMajor != major || location.Scheme+"://"+location.Host != consentOrigin(s, "https") {
+			t.Fatal(r.Status, r.Proto, location)
+		}
+		target := s.returnTarget(netip.MustParseAddr("127.0.0.1"), location.Query()["return"], time.Now())
+		if target == nil || target.String() != "http://other.example:8080/a%2Fb?c=d" {
+			t.Fatal("lost original site", target)
+		}
 	}
 }
 
@@ -562,7 +770,7 @@ func TestConsentReturnFlow(t *testing.T) {
 	client := &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
-	origin := "http://" + cfg.Server.VisibleHostname
+	origin := consentOrigin(s, "http")
 	do := func(method, target, data string, status int) (*http.Response, string) {
 		t.Helper()
 		r, err := http.NewRequestWithContext(t.Context(), method, target, strings.NewReader(data))
@@ -589,7 +797,7 @@ func TestConsentReturnFlow(t *testing.T) {
 	location, err := res.Location()
 	check(t, err)
 	token := location.Query().Get("return")
-	if location.Host != cfg.Server.VisibleHostname || location.Scheme != "http" || location.Path != "/" || len(token) != maxReturnToken {
+	if location.Scheme+"://"+location.Host != origin || location.Path != "/" || len(token) != maxReturnToken {
 		t.Fatal("missing consent redirect with maximum-size token")
 	}
 	res, html := do(http.MethodGet, location.String(), "", 200)
@@ -629,13 +837,15 @@ func TestConsentReturnFlow(t *testing.T) {
 
 	stop()
 	var accepted int
+	port := int(netip.MustParseAddrPort(s.endpoints["http"][0]).Port())
 	check(t, accesslog.Scan(cfg.Log.Dir, accesslog.Query{}, func(r *accesslog.Record, raw []byte) bool {
 		if strings.Contains(string(raw), token) || strings.Contains(string(raw), "private%2Bquery") || strings.Contains(r.URL, "?") {
 			t.Error("access log retained a query or return token")
 		}
 		if r.Result == string(guard.ConsentAccepted) {
 			accepted++
-			if r.URL != origin+"/consent/"+cfg.Consent.TermsVersion || r.Method != http.MethodPost || r.Status != 303 || r.DestHost != cfg.Server.VisibleHostname || r.DestPort != 80 || r.DestIP != "" {
+			if r.URL != "http://"+cfg.Server.VisibleHostname+"/consent/"+cfg.Consent.TermsVersion || r.Method != http.MethodPost ||
+				r.Status != 303 || r.DestHost != cfg.Server.VisibleHostname || r.DestPort != port || r.DestIP != "" {
 				t.Errorf("consent record: %+v", r)
 			}
 		}
